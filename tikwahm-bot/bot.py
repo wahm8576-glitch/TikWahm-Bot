@@ -2521,7 +2521,10 @@ def _rich_buttons_block(*buttons):
 
 
 def _rich_button(text, callback_data, style="primary"):
-    return {"text": text, "style": style, "callback_data": callback_data}
+    button = {"text": text, "callback_data": callback_data}
+    if style is not None:
+        button["style"] = style
+    return button
 
 
 def _welcome_rich_message(user, language):
@@ -2535,13 +2538,17 @@ def _welcome_rich_message(user, language):
             {"type": "paragraph", "text": copy["description"]},
             {"type": "paragraph", "text": copy["send"]},
             {"type": "paragraph", "text": copy["sections"]},
-            _rich_buttons_block(_rich_button(copy["private"], "menu:private")),
+            _rich_buttons_block(
+                _rich_button(copy["private"], "menu:private", style=None)
+            ),
             # RTL rendering mirrors the pair; this payload displays search on the left.
             _rich_buttons_block(
-                _rich_button(copy["download"], "menu:download"),
-                _rich_button(copy["search"], "menu:search"),
+                _rich_button(copy["download"], "menu:download", style=None),
+                _rich_button(copy["search"], "menu:search", style=None),
             ),
-            _rich_buttons_block(_rich_button(copy["change_language"], "lang:choose")),
+            _rich_buttons_block(
+                _rich_button(copy["change_language"], "lang:choose", style=None)
+            ),
         ],
         "is_rtl": language == "ar",
     }

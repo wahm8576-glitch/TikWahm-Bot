@@ -59,6 +59,9 @@ class WelcomeMenuTests(unittest.TestCase):
             [[button["callback_data"] for button in row] for row in rows],
             [["menu:private"], ["menu:download", "menu:search"], ["lang:choose"]],
         )
+        self.assertTrue(
+            all("style" not in button for row in rows for button in row)
+        )
         self.assertNotIn(
             "download:video",
             [button["callback_data"] for row in rows for button in row],
@@ -74,6 +77,10 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertEqual(
             [[button["callback_data"] for button in row] for row in rows],
             [["lang:ar", "lang:en"], ["menu:home"]],
+        )
+        self.assertEqual(
+            [[button["style"] for button in row] for row in rows],
+            [["primary", "primary"], ["primary"]],
         )
 
     def test_language_choose_callback_opens_picker_without_changing_language(self):
