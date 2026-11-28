@@ -16,6 +16,7 @@ from private_actions import TikTokManager, extract_video_ids_from_text, parse_au
 SESSION_INPUT_TTL_SECONDS = 10 * 60
 PENDING_ACTION_TTL_SECONDS = 10 * 60
 SESSION_IDLE_TTL_SECONDS = 60 * 60
+MAX_SESSION_FILE_BYTES = 100_000
 MAX_DELETE_COUNT = 100
 MAX_DIRECT_VIDEO_IDS = 10
 
@@ -651,6 +652,116 @@ class PrivateSection:
             )
             return True
         return False
+
+    async def handle_document(self, message):
+        """Accept a small text/JSON cookie export only after private-chat consent."""
+        user = getattr(message, "from_user", None)
+        user_id = self._user_id(user)
+        document = getattr(message, "document", None)
+        if user_id is None or document is None:
+            return False
+
+        language = self.user_language(user)
+        en = language == "en"
+        self.user_languages[user_id] = language
+        pending_session = self.pending_sessions.get(user_id)
+        if pending_session is None:
+            if not self._chat_is_private(message):
+                return False
+            file_name = str(getattr(document, "file_name", "") or "").lower()
+            mime_type = str(getattr(document, "mime_type", "") or "").lower()
+            looks_like_export = file_name.endswith((".txt", ".json")) or mime_type in {
+                "text/plain", "application/json", "text/json", "application/octet-stream"
+            }
+            if not looks_like_export:
+                return False
+            await self.bot.reply_to(
+                message,
+                (
+                    "This file was not downloaded or processed. Open the private section, choose "
+                    "Connect TikTok session, review the security notice, and agree before sending "
+                    "a .txt or .json export. If this file contains a session, remove its message "
+                    "from this chat and revoke that session if needed."
+                    if en
+                    else "لم أحمّل هذا الملف أو أعالجه. افتح القسم الخاص، واختر «ربط جلسة TikTok»، "
+                    "واقرأ التنبيه الأمني ووافق عليه قبل إرسال تصدير .txt أو .json. إذا كان الملف "
+                    "يحتوي جلسة، احذف رسالته من المحادثة وأبطل تلك الجلسة عند الحاجة."
+                ),
+            )
+            return True
+
+        if not self._chat_is_private(message):
+            await self.bot.reply_to(
+                message,
+                "Use the bot's private chat for this step."
+                if en else "أكمل هذه الخطوة في المحادثة الخاصة مع البوت.",
+            )
+            return True
+        if pending_session <= self._now():
+            self.pending_sessions.pop(user_id, None)
+            await self.bot.reply_to(
+                message,
+                "The session prompt expired; open the private section to try again."
+                if en else "انتهت مهلة إدخال الجلسة؛ افتح القسم الخاص للمحاولة مجددًا.",
+            )
+            return True
+        if user_id in self.verifying_users:
+            await self.bot.reply_to(
+                message,
+                "Verification is already running."
+                if en else "يجري التحقق من الجلسة بالفعل.",
+            )
+            return True
+
+        file_name = str(getattr(document, "file_name", "") or "").lower()
+        mime_type = str(getattr(document, "mime_type", "") or "").lower()
+        supported = file_name.endswith((".txt", ".json")) or mime_type in {
+            "text/plain", "application/json", "text/json", "application/octet-stream"
+        }
+        if not supported:
+            await self.bot.reply_to(
+                message,
+                "Send a .txt or .json export, or paste its contents as text."
+                if en else "أرسل تصديرًا بامتداد .txt أو .json، أو الصق محتواه كنص.",
+            )
+            return True
+        try:
+            declared_size = int(getattr(document, "file_size", 0) or 0)
+        except (TypeError, ValueError):
+            declared_size = 0
+        if declared_size > MAX_SESSION_FILE_BYTES:
+            await self.bot.reply_to(
+                message,
+                "The export is too large; use a text or JSON file under 100 KB."
+                if en else "حجم التصدير أكبر من المسموح؛ أرسل ملفًا نصيًا أو JSON أقل من 100 كيلوبايت.",
+            )
+            return True
+
+        try:
+            file_info = await self.bot.get_file(getattr(document, "file_id", None))
+            payload = await self.bot.download_file(getattr(file_info, "file_path", None))
+            if isinstance(payload, str):
+                payload = payload.encode("utf-8")
+            payload = bytes(payload or b"")
+            if not payload or len(payload) > MAX_SESSION_FILE_BYTES:
+                raise ValueError("invalid_size")
+            text = payload.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            await self.bot.reply_to(
+                message,
+                "The file must be UTF-8 text; export it again as .txt or .json."
+                if en else "يجب أن يكون الملف نصًا بترميز UTF-8؛ أعد تصديره بصيغة .txt أو .json.",
+            )
+            return True
+        except Exception:
+            await self.bot.reply_to(
+                message,
+                "Could not read that export. Nothing was verified or changed."
+                if en else "تعذر قراءة التصدير؛ لم يتم التحقق من الجلسة أو تغيير أي شيء.",
+            )
+            return True
+
+        return await self.handle_message(message, text)
 
     async def offer_video_actions(self, message, text):
         user = getattr(message, "from_user", None)

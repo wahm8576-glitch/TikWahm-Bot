@@ -113,6 +113,21 @@ class PrivateActionParsingTests(unittest.TestCase):
         self.assertEqual(lines["cookies"]["sessionid_ss"], "ss-value-123456")
         self.assertEqual(lines["cookies"]["tt_csrf_token"], "csrf-token")
 
+    def test_browser_cookie_export_with_parenthesized_header_is_supported(self):
+        export = """store-country-sign = placeholder-store-sign
+domain=.tiktok.com  path=/  secure=no  httpOnly=yes
+tiktok_webapp_theme = light
+domain=.www.tiktok.com  path=/  secure=yes  httpOnly=no
+Cookie header (name=value; ...):
+sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-123456; sid_tt=synthetic-sid-value; tt_csrf_token=synthetic-csrf; theme=ignored
+"""
+        parsed = parse_auth_input(export)
+        self.assertEqual(parsed["cookies"]["sessionid"], "synthetic-session-value-123456")
+        self.assertEqual(parsed["cookies"]["sessionid_ss"], "synthetic-session-value-123456")
+        self.assertEqual(parsed["cookies"]["sid_tt"], "synthetic-sid-value")
+        self.assertEqual(parsed["cookies"]["tt_csrf_token"], "synthetic-csrf")
+        self.assertNotIn("theme", parsed["cookies"])
+
     def test_labeled_session_id_and_case_varied_json_export_are_supported(self):
         labeled = parse_auth_input("Session ID: labeled-session-123456")
         self.assertEqual(labeled["cookies"]["sessionid"], "labeled-session-123456")
@@ -295,6 +310,95 @@ class PrivateSectionTests(unittest.TestCase):
         parse.assert_not_called()
         self.assertNotIn(self.user.id, self.section.user_sessions)
 
+    def test_export_document_without_consent_is_not_downloaded(self):
+        self.fake_bot.get_file = AsyncMock()
+        self.fake_bot.download_file = AsyncMock()
+        document_message = SimpleNamespace(
+            chat=SimpleNamespace(id=321, type="private"),
+            from_user=self.user,
+            message_id=701,
+            document=SimpleNamespace(
+                file_id="synthetic-file-id",
+                file_name="synthetic-export.txt",
+                mime_type="text/plain",
+                file_size=100,
+            ),
+        )
+        handled = self.run_async(self.section.handle_document(document_message))
+        self.assertTrue(handled)
+        self.fake_bot.get_file.assert_not_awaited()
+        self.fake_bot.download_file.assert_not_awaited()
+        notice = self.fake_bot.reply_to.await_args.args[1]
+        self.assertIn("لم أحمّل هذا الملف", notice)
+
+    def test_synthetic_export_document_is_verified_only_after_consent(self):
+        export = (
+            "store-country-sign = placeholder-store-sign\n"
+            "domain=.tiktok.com  path=/  secure=no  httpOnly=yes\n"
+            "Cookie header (name=value; ...):\n"
+            "sessionid=synthetic-session-value-123456; "
+            "sessionid_ss=synthetic-session-value-123456; "
+            "sid_tt=synthetic-sid-value; tt_csrf_token=synthetic-csrf; theme=ignored"
+        )
+        self.fake_bot.get_file = AsyncMock(
+            return_value=SimpleNamespace(file_path="synthetic/export.txt")
+        )
+        self.fake_bot.download_file = AsyncMock(return_value=export.encode("utf-8"))
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        document_message = SimpleNamespace(
+            chat=SimpleNamespace(id=321, type="private"),
+            from_user=self.user,
+            message_id=702,
+            document=SimpleNamespace(
+                file_id="synthetic-file-id",
+                file_name="synthetic-export.txt",
+                mime_type="text/plain",
+                file_size=len(export.encode("utf-8")),
+            ),
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_account_info.return_value = {
+            "valid": True,
+            "uid": "12345",
+            "username": "sample_user",
+            "name": "Sample",
+        }
+        with patch("private_section.TikTokManager", return_value=fake_manager) as manager_ctor:
+            handled = self.run_async(self.section.handle_document(document_message))
+        self.assertTrue(handled)
+        self.fake_bot.get_file.assert_awaited_once_with("synthetic-file-id")
+        self.fake_bot.download_file.assert_awaited_once_with("synthetic/export.txt")
+        fake_manager.get_account_info.assert_called_once()
+        self.assertIn(self.user.id, self.section.user_sessions)
+        self.assertEqual(
+            manager_ctor.call_args.args[0]["sessionid"],
+            "synthetic-session-value-123456",
+        )
+        self.fake_bot.delete_message.assert_awaited_once_with(321, 702)
+        self.assertIn("@sample_user", self.fake_bot.edit_message_text.await_args.kwargs["text"])
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_group_export_document_is_not_downloaded(self):
+        self.fake_bot.get_file = AsyncMock()
+        self.fake_bot.download_file = AsyncMock()
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        document_message = SimpleNamespace(
+            chat=SimpleNamespace(id=-999, type="group"),
+            from_user=self.user,
+            message_id=703,
+            document=SimpleNamespace(
+                file_id="synthetic-file-id",
+                file_name="synthetic-export.txt",
+                mime_type="text/plain",
+                file_size=100,
+            ),
+        )
+        handled = self.run_async(self.section.handle_document(document_message))
+        self.assertTrue(handled)
+        self.fake_bot.get_file.assert_not_awaited()
+        self.fake_bot.download_file.assert_not_awaited()
+        self.assertIn("المحادثة الخاصة", self.fake_bot.reply_to.await_args.args[1])
+
     def test_count_input_only_creates_confirmation_without_deleting(self):
         manager = SimpleNamespace(close=MagicMock())
         self.section.user_sessions[self.user.id] = {
@@ -378,6 +482,12 @@ class MainBotIntegrationTests(unittest.TestCase):
             asyncio.run(bot._send_menu_section(123, user, "private"))
         send_menu.assert_awaited_once()
         self.assertEqual(send_menu.await_args.args[:2], (123, user))
+
+    def test_document_handler_routes_to_private_section(self):
+        message = SimpleNamespace(document=SimpleNamespace(file_id="synthetic-file-id"))
+        with patch.object(bot.PRIVATE_SECTION, "handle_document", new_callable=AsyncMock) as handle:
+            asyncio.run(bot.handle_private_section_document(message))
+        handle.assert_awaited_once_with(message)
 
     def test_docker_image_copies_private_modules(self):
         dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"

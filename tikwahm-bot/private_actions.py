@@ -97,7 +97,9 @@ def parse_auth_input(raw_text):
         clean = line.lstrip("\ufeff").strip()
         if not clean or clean.startswith("#"):
             continue
-        cookie_header = re.match(r"(?i)^cookie\s*header\s*[:=]\s*(.*)$", clean)
+        cookie_header = re.match(
+            r"(?i)^cookie\s*header(?:\s*\([^)]*\))?\s*[:=]\s*(.*)$", clean
+        )
         if cookie_header:
             clean = cookie_header.group(1).strip()
         elif clean.lower().startswith("cookie:"):

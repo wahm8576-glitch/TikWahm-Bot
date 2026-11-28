@@ -3294,6 +3294,12 @@ async def country_admin_callback(call):
     )
 
 
+@bot.message_handler(content_types=["document"])
+async def handle_private_section_document(message):
+    if await PRIVATE_SECTION.handle_document(message):
+        return
+
+
 @bot.message_handler(func=lambda message: True)
 async def handle_username_message(message):
     global _ADMIN_USER_ID, _ADMIN_PENDING_PRICE_USER_ID
