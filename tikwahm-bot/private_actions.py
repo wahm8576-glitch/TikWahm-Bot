@@ -1,0 +1,368 @@
+"""Short-lived TikTok account actions used by the private section of TikWahm.
+
+Credentials are held only by the in-memory requests.Session owned by the bot
+process. This module never persists, prints, or returns raw cookie values.
+"""
+
+import json
+import re
+from urllib.parse import quote
+
+import requests
+
+
+TIKTOK_BASE_URL = "https://www.tiktok.com"
+REQUEST_TIMEOUT_SECONDS = 15
+MAX_VIDEO_ID_LENGTH = 25
+ALLOWED_COOKIE_NAMES = frozenset(
+    {
+        "sessionid",
+        "sessionid_ss",
+        "sid_tt",
+        "tt_csrf_token",
+        "msToken",
+        "ttwid",
+        "odin_tt",
+        "d_ticket",
+    }
+)
+
+
+def _safe_cookie_value(value):
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or len(value) > 16_384 or any(ch in value for ch in "\r\n;"):
+        return ""
+    return value
+
+
+def _add_cookie(cookies, name, value):
+    if not isinstance(name, str):
+        return
+    name = name.strip()
+    if name == "session_key":
+        name = "sessionid"
+    if name not in ALLOWED_COOKIE_NAMES:
+        return
+    value = _safe_cookie_value(value)
+    if value:
+        cookies.setdefault(name, value)
+
+
+def _collect_json_cookies(obj, cookies):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in ALLOWED_COOKIE_NAMES or key == "session_key":
+                _add_cookie(cookies, key, value)
+        name = obj.get("name")
+        value = obj.get("value")
+        if isinstance(name, str) and isinstance(value, str):
+            _add_cookie(cookies, name, value)
+        for value in obj.values():
+            if isinstance(value, (dict, list)):
+                _collect_json_cookies(value, cookies)
+    elif isinstance(obj, list):
+        for value in obj:
+            if isinstance(value, (dict, list)):
+                _collect_json_cookies(value, cookies)
+
+
+def parse_auth_input(raw_text):
+    """Parse a TikTok session ID or cookie export, retaining TikTok cookies only."""
+    text = str(raw_text or "").strip()
+    if not text or len(text) > 100_000:
+        raise ValueError("invalid_session_format")
+
+    cookies = {}
+    if text.startswith(("{", "[")):
+        try:
+            _collect_json_cookies(json.loads(text), cookies)
+        except (ValueError, TypeError):
+            pass
+
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        if clean.lower().startswith("cookie:"):
+            clean = clean.split(":", 1)[1].strip()
+        if clean.lower().startswith("cookie header"):
+            continue
+        for part in clean.split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, value = part.split("=", 1)
+            _add_cookie(cookies, name, value)
+
+    if not cookies and "=" not in text:
+        session_id = re.sub(r"\s+", "", text)
+        if len(session_id) >= 16 and re.fullmatch(r"[A-Za-z0-9_%-]+", session_id):
+            _add_cookie(cookies, "sessionid", session_id)
+
+    session_id = cookies.get("sessionid") or cookies.get("sessionid_ss")
+    if not session_id:
+        raise ValueError("invalid_session_format")
+    cookies.setdefault("sessionid", session_id)
+    cookies.setdefault("sessionid_ss", session_id)
+    return {"cookies": cookies, "count": len(cookies)}
+
+
+def extract_video_ids_from_text(text, limit=10):
+    """Extract unique TikTok video IDs from links or explicit numeric IDs."""
+    text = str(text or "")
+    found = []
+    for video_id in re.findall(r"/video/(\d{10,25})", text):
+        if video_id not in found:
+            found.append(video_id)
+    for video_id in re.findall(r"\b(\d{15,25})\b", text):
+        if video_id not in found:
+            found.append(video_id)
+    return found[: max(0, int(limit))]
+
+
+class TikTokManager:
+    """A single user's temporary authenticated TikTok HTTP session."""
+
+    def __init__(self, cookies):
+        if not isinstance(cookies, dict) or not cookies.get("sessionid"):
+            raise ValueError("invalid_session_format")
+        self.session = requests.Session()
+        self.session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+                    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 "
+                    "Mobile/15E148 Safari/604.1"
+                ),
+                "Referer": f"{TIKTOK_BASE_URL}/",
+                "Origin": TIKTOK_BASE_URL,
+                "Accept": "application/json, text/plain, */*",
+            }
+        )
+        for name, value in cookies.items():
+            if name in ALLOWED_COOKIE_NAMES and _safe_cookie_value(value):
+                self.session.cookies.set(name, value, domain=".tiktok.com")
+        csrf = cookies.get("tt_csrf_token")
+        if csrf:
+            self.session.headers["x-secsdk-csrf-token"] = csrf
+        self._closed = False
+
+    def close(self):
+        """Best-effort removal of session credentials from this process object."""
+        self.session.headers.pop("x-secsdk-csrf-token", None)
+        try:
+            self.session.cookies.clear()
+        except Exception:
+            pass
+        self.session.close()
+        self._closed = True
+
+    @staticmethod
+    def _response_json(response):
+        if getattr(response, "status_code", 0) != 200:
+            return None
+        try:
+            value = response.json()
+        except Exception:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def get_account_info(self):
+        """Verify the session and return only a display name and account handle."""
+        if self._closed:
+            return {"valid": False}
+        for endpoint in (
+            "/passport/web/account/info/",
+            "/passport/web/user/info/",
+        ):
+            try:
+                response = self.session.get(
+                    f"{TIKTOK_BASE_URL}{endpoint}", timeout=REQUEST_TIMEOUT_SECONDS
+                )
+                payload = self._response_json(response)
+            except Exception:
+                payload = None
+            if not payload:
+                continue
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                continue
+            success = payload.get("message") == "success" or payload.get("status_code") in (0, "0")
+            if not success:
+                continue
+            user_id = str(data.get("user_id_str") or data.get("user_id") or "")
+            username = str(data.get("username") or "").strip().lstrip("@")
+            if not user_id and not username:
+                continue
+            display_name = str(
+                data.get("screen_name") or data.get("name") or username or ""
+            ).strip()
+            if (not display_name or display_name.lower().startswith("user")) and username:
+                try:
+                    profile = self.session.get(
+                        f"{TIKTOK_BASE_URL}/@{quote(username, safe='._-')}",
+                        timeout=REQUEST_TIMEOUT_SECONDS,
+                    )
+                    if profile.status_code == 200:
+                        match = re.search(
+                            r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
+                            r'type="application/json">(.*?)</script>',
+                            profile.text,
+                            flags=re.DOTALL,
+                        )
+                        if match:
+                            document = json.loads(match.group(1))
+                            user = (
+                                document.get("__DEFAULT_SCOPE__", {})
+                                .get("webapp.user-detail", {})
+                                .get("userInfo", {})
+                                .get("user", {})
+                            )
+                            display_name = str(user.get("nickname") or display_name)
+                except Exception:
+                    pass
+            return {
+                "valid": True,
+                "uid": user_id or "",
+                "username": username,
+                "name": display_name or username,
+            }
+        return {"valid": False}
+
+    def get_sec_uid(self, uid, username=""):
+        if uid and str(uid).startswith("MS4wLjABAAAA"):
+            return str(uid)
+        clean_user = str(username or "").strip().lstrip("@")
+        if not clean_user or self._closed:
+            return str(uid or "")
+        try:
+            response = self.session.get(
+                f"{TIKTOK_BASE_URL}/@{quote(clean_user, safe='._-')}",
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            if response.status_code != 200:
+                return str(uid or "")
+            match = re.search(
+                r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
+                r'type="application/json">(.*?)</script>',
+                response.text,
+                flags=re.DOTALL,
+            )
+            if not match:
+                return str(uid or "")
+            document = json.loads(match.group(1))
+            user = (
+                document.get("__DEFAULT_SCOPE__", {})
+                .get("webapp.user-detail", {})
+                .get("userInfo", {})
+                .get("user", {})
+            )
+            return str(user.get("secUid") or uid or "")
+        except Exception:
+            return str(uid or "")
+
+    def fetch_videos(self, uid, mode, count=30, cursor=0, sec_uid=""):
+        """Fetch only the selected likes/reposts list; never fall back to all videos."""
+        if self._closed or mode not in {"likes", "reposts"}:
+            return {"ids": [], "cursor": cursor, "has_more": False, "error": "unavailable"}
+        endpoint = "favorite" if mode == "likes" else "repost"
+        params = {
+            "aid": "1988",
+            "count": max(1, min(int(count), 30)),
+            "cursor": max(0, int(cursor)),
+            "secUid": str(sec_uid or uid or ""),
+        }
+        if uid:
+            params["user_id"] = str(uid)
+        last_response = None
+        for include_user_id in (True, False):
+            request_params = dict(params)
+            if not include_user_id:
+                request_params.pop("user_id", None)
+            try:
+                response = self.session.get(
+                    f"{TIKTOK_BASE_URL}/api/{endpoint}/item_list/",
+                    params=request_params,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+                payload = self._response_json(response)
+            except Exception:
+                payload = None
+            if not payload:
+                continue
+            last_response = payload
+            code = payload.get("status_code", 0)
+            if code not in (0, "0", None):
+                continue
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            items = payload.get("itemList") or payload.get("aweme_list") or data.get("itemList") or []
+            ids = []
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    video_id = str(item.get("id") or item.get("aweme_id") or "")
+                    if re.fullmatch(r"\d{10,25}", video_id) and video_id not in ids:
+                        ids.append(video_id)
+            if ids:
+                next_cursor = payload.get("cursor", cursor)
+                try:
+                    next_cursor = int(next_cursor)
+                except (TypeError, ValueError):
+                    next_cursor = cursor
+                return {
+                    "ids": ids[: max(1, min(int(count), 30))],
+                    "cursor": next_cursor,
+                    "has_more": bool(payload.get("hasMore", payload.get("has_more", False))),
+                    "error": "",
+                }
+            message = payload.get("status_msg") or payload.get("message") or ""
+            if message and str(message).lower() not in {"success", "ok"}:
+                continue
+        return {
+            "ids": [],
+            "cursor": cursor,
+            "has_more": False,
+            "error": "list_unavailable" if last_response else "request_failed",
+        }
+
+    def remove_video(self, video_id, mode):
+        """Remove one like/repost; fail closed on unknown or non-JSON responses."""
+        video_id = str(video_id or "")
+        if (
+            self._closed
+            or mode not in {"likes", "reposts"}
+            or not re.fullmatch(r"\d{10,25}", video_id)
+        ):
+            return False, "invalid_request"
+        if mode == "likes":
+            path = "/api/commit/item/digg/"
+            params = {"aid": "1988", "aweme_id": video_id, "type": "0"}
+            payload = {"aweme_id": video_id, "type": "0", "aid": "1988"}
+        else:
+            path = "/api/repost/delete/"
+            params = {"aid": "1988", "item_id": video_id}
+            payload = {"item_id": video_id, "aweme_id": video_id, "aid": "1988"}
+        try:
+            response = self.session.post(
+                f"{TIKTOK_BASE_URL}{path}",
+                params=params,
+                data=payload,
+                timeout=10,
+            )
+            result = self._response_json(response)
+        except Exception:
+            result = None
+        if not result:
+            return False, "request_failed"
+        code = result.get("status_code")
+        message = str(result.get("message") or result.get("status_msg") or "").lower()
+        has_success_signal = (
+            ("status_code" in result and code in (0, "0"))
+            or message in {"success", "ok"}
+        )
+        if has_success_signal and code in (0, "0", None) and message in {"", "success", "ok"}:
+            return True, ""
+        return False, "rejected"

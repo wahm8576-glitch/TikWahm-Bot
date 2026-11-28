@@ -1,0 +1,352 @@
+import asyncio
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.setdefault("BOT_TOKEN", "123456:unit-test-token-not-for-network-use")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bot
+from private_actions import TikTokManager, extract_video_ids_from_text, parse_auth_input
+from private_section import PrivateSection, SESSION_IDLE_TTL_SECONDS
+
+
+class FakeCookieJar:
+    def __init__(self):
+        self.values = {}
+
+    def set(self, name, value, **_kwargs):
+        self.values[name] = value
+
+    def clear(self):
+        self.values.clear()
+
+
+class FakeResponse:
+    def __init__(self, payload, status_code=200, text=""):
+        self.payload = payload
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return self.payload
+
+
+class FakeHttpSession:
+    def __init__(self, response=None):
+        self.headers = {}
+        self.cookies = FakeCookieJar()
+        self.response = response or FakeResponse({})
+        self.get_calls = []
+        self.post_calls = []
+        self.close = MagicMock()
+
+    def get(self, url, **kwargs):
+        self.get_calls.append((url, kwargs))
+        return self.response
+
+    def post(self, url, **kwargs):
+        self.post_calls.append((url, kwargs))
+        return self.response
+
+
+class FakeBot:
+    def __init__(self):
+        self.callback_predicates = []
+        self.answer_callback_query = AsyncMock()
+        self.send_message = AsyncMock(return_value=SimpleNamespace(message_id=900))
+        self.reply_to = AsyncMock()
+        self.edit_message_text = AsyncMock()
+        self.delete_message = AsyncMock()
+
+    def callback_query_handler(self, func):
+        self.callback_predicates.append(func)
+        return lambda handler: handler
+
+
+class PrivateActionParsingTests(unittest.TestCase):
+    def test_cookie_header_keeps_only_tiktok_session_allowlist(self):
+        parsed = parse_auth_input(
+            "sessionid=session-value-123456; sessionid_ss=other-value-123456; "
+            "unrelated=not-forwarded; tt_csrf_token=csrf-value"
+        )
+        self.assertEqual(
+            set(parsed["cookies"]),
+            {"sessionid", "sessionid_ss", "tt_csrf_token"},
+        )
+        self.assertNotIn("unrelated", parsed["cookies"])
+        self.assertEqual(parsed["count"], 3)
+
+    def test_nested_json_cookie_export_is_filtered(self):
+        parsed = parse_auth_input(
+            '{"cookies":[{"name":"session_key","value":"abcde12345678901"},'
+            '{"name":"analytics_cookie","value":"exclude-me"}]}'
+        )
+        self.assertEqual(parsed["cookies"]["sessionid"], "abcde12345678901")
+        self.assertEqual(parsed["cookies"]["sessionid_ss"], "abcde12345678901")
+        self.assertNotIn("analytics_cookie", parsed["cookies"])
+
+    def test_plain_session_id_is_supported_but_invalid_input_fails(self):
+        parsed = parse_auth_input("session_value_123456789")
+        self.assertEqual(parsed["cookies"]["sessionid"], "session_value_123456789")
+        with self.assertRaises(ValueError):
+            parse_auth_input("too-short")
+        with self.assertRaises(ValueError):
+            parse_auth_input("x" * 100_001)
+
+    def test_extracts_unique_video_ids_and_obeys_limit(self):
+        text = (
+            "https://www.tiktok.com/@sample/video/1234567890123456789 "
+            "1234567890123456789 9876543210987654321"
+        )
+        self.assertEqual(
+            extract_video_ids_from_text(text, limit=1),
+            ["1234567890123456789"],
+        )
+        self.assertEqual(
+            extract_video_ids_from_text(text),
+            ["1234567890123456789", "9876543210987654321"],
+        )
+
+    def test_account_verification_never_returns_email_or_phone(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "message": "success",
+                    "data": {
+                        "user_id_str": "12345",
+                        "username": "sample_user",
+                        "screen_name": "Sample",
+                        "email": "private@example.invalid",
+                        "mobile": "+10000000000",
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            info = manager.get_account_info()
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["username"], "sample_user")
+        self.assertNotIn("email", info)
+        self.assertNotIn("phone", info)
+
+    def test_close_clears_cookie_jar_and_csrf_header(self):
+        fake_http = FakeHttpSession()
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager(
+                {"sessionid": "session-value-123456", "tt_csrf_token": "csrf-value"}
+            )
+        self.assertIn("sessionid", fake_http.cookies.values)
+        self.assertIn("x-secsdk-csrf-token", fake_http.headers)
+        manager.close()
+        self.assertEqual(fake_http.cookies.values, {})
+        self.assertNotIn("x-secsdk-csrf-token", fake_http.headers)
+        fake_http.close.assert_called_once()
+
+    def test_non_json_delete_response_is_failure(self):
+        fake_http = FakeHttpSession(FakeResponse(None, text="not-json"))
+        fake_http.response.json = MagicMock(side_effect=ValueError("not-json"))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            success, _reason = manager.remove_video("1234567890123456789", "likes")
+        self.assertFalse(success)
+        self.assertEqual(len(fake_http.post_calls), 1)
+
+    def test_empty_json_delete_response_is_not_reported_as_success(self):
+        fake_http = FakeHttpSession(FakeResponse({}))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            success, _reason = manager.remove_video("1234567890123456789", "likes")
+        self.assertFalse(success)
+
+
+class PrivateSectionTests(unittest.TestCase):
+    def setUp(self):
+        self.fake_bot = FakeBot()
+        self.sent_rich = AsyncMock()
+        self.section = PrivateSection(
+            self.fake_bot,
+            bot.types,
+            self.sent_rich,
+            lambda user: getattr(user, "language_code", "ar"),
+        )
+        self.user = SimpleNamespace(id=321, language_code="ar", first_name="Test")
+        self.private_message = SimpleNamespace(
+            chat=SimpleNamespace(id=321, type="private"),
+            from_user=self.user,
+            message_id=654,
+            text="",
+        )
+
+    def tearDown(self):
+        for handle in self.section.expiry_handles.values():
+            handle.cancel()
+
+    def run_async(self, awaitable):
+        return asyncio.run(awaitable)
+
+    def call(self, data, chat_type="private"):
+        return SimpleNamespace(
+            id="callback-1",
+            data=data,
+            from_user=self.user,
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=321, type=chat_type), message_id=777
+            ),
+        )
+
+    def test_only_private_namespace_is_registered(self):
+        self.assertEqual(len(self.fake_bot.callback_predicates), 1)
+        predicate = self.fake_bot.callback_predicates[0]
+        self.assertTrue(predicate(SimpleNamespace(data="private:connect")))
+        self.assertFalse(predicate(SimpleNamespace(data="menu:private")))
+
+    def test_consent_notice_explains_server_processing_and_memory_storage(self):
+        self.run_async(self.section.callback(self.call("private:connect")))
+        notice = self.fake_bot.send_message.await_args.kwargs["text"]
+        self.assertIn("خادم بوت TikWahm", notice)
+        self.assertIn("ذاكرة هذه العملية فقط", notice)
+        self.assertIn("قد يعالجها أو يحتفظ بها", notice)
+        buttons = self.fake_bot.send_message.await_args.kwargs["reply_markup"]
+        self.assertTrue(any(
+            button.callback_data == "private:consent"
+            for row in buttons.keyboard for button in row
+        ))
+
+    def test_group_callback_cannot_start_session_flow(self):
+        self.run_async(
+            self.section.callback(self.call("private:connect", chat_type="group"))
+        )
+        self.assertNotIn(self.user.id, self.section.pending_sessions)
+        self.fake_bot.send_message.assert_not_awaited()
+        self.fake_bot.answer_callback_query.assert_awaited_once()
+
+    def test_session_message_is_deleted_before_verification_and_pii_is_not_shown(self):
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        fake_manager = MagicMock()
+        fake_manager.get_account_info.return_value = {
+            "valid": True,
+            "uid": "12345",
+            "username": "sample_user",
+            "name": "Sample",
+            "email": "must-not-show@example.invalid",
+            "phone": "must-not-show",
+        }
+        with patch(
+            "private_section.parse_auth_input",
+            return_value={"cookies": {"sessionid": "fake-session"}, "count": 1},
+        ), patch("private_section.TikTokManager", return_value=fake_manager) as manager_ctor:
+            self.run_async(self.section.handle_message(self.private_message, "private-session-input"))
+        self.fake_bot.delete_message.assert_awaited_once_with(321, 654)
+        self.assertIn(self.user.id, self.section.user_sessions)
+        manager_ctor.assert_called_once()
+        result_text = self.fake_bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("@sample_user", result_text)
+        self.assertNotIn("must-not-show", result_text)
+        fake_manager.close.assert_not_called()
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_group_session_input_is_not_parsed(self):
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        group_message = SimpleNamespace(
+            chat=SimpleNamespace(id=-999, type="group"),
+            from_user=self.user,
+            message_id=700,
+        )
+        with patch("private_section.parse_auth_input") as parse:
+            handled = self.run_async(self.section.handle_message(group_message, "secret-input"))
+        self.assertTrue(handled)
+        parse.assert_not_called()
+        self.assertNotIn(self.user.id, self.section.user_sessions)
+
+    def test_count_input_only_creates_confirmation_without_deleting(self):
+        manager = SimpleNamespace(close=MagicMock())
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+        self.section.pending_counts[self.user.id] = {
+            "mode": "likes",
+            "expires_at": self.section._now() + 60,
+        }
+        handled = self.run_async(self.section.handle_message(self.private_message, "٣"))
+        self.assertTrue(handled)
+        self.assertEqual(len(self.section.confirmations), 1)
+        confirmation = next(iter(self.section.confirmations.values()))
+        self.assertEqual(confirmation["count"], 3)
+        self.assertEqual(confirmation["mode"], "likes")
+        text = self.fake_bot.send_message.await_args.kwargs["text"]
+        self.assertIn("3", text)
+        self.assertIn("تأكيد", text)
+
+    def test_confirm_button_starts_mocked_cleanup_only_after_confirmation(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "sec-id"
+        manager.fetch_videos.return_value = {
+            "ids": ["1234567890123456789"],
+            "cursor": 0,
+            "has_more": False,
+        }
+        manager.remove_video.return_value = (True, "")
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345", "username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+        self.section.confirmations["one-time-token"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "likes",
+            "count": 1,
+            "expires_at": self.section._now() + 60,
+        }
+
+        async def run_flow():
+            await self.section.callback(self.call("private:confirm:one-time-token"))
+            await self.section.active_tasks[self.user.id]
+
+        self.run_async(run_flow())
+        manager.remove_video.assert_called_once_with("1234567890123456789", "likes")
+        self.assertNotIn(self.user.id, self.section.active_tasks)
+        self.assertTrue(self.fake_bot.edit_message_text.await_count >= 1)
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_logout_clears_memory_session_and_closes_manager(self):
+        manager = MagicMock()
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"username": "sample_user"},
+            "expires_at": self.section._now() + 60,
+        }
+        self.run_async(self.section.callback(self.call("private:logout")))
+        self.assertNotIn(self.user.id, self.section.user_sessions)
+        manager.close.assert_called_once()
+
+    def test_idle_expiration_clears_session_and_closes_manager(self):
+        manager = MagicMock()
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {},
+            "expires_at": 0,
+        }
+        self.section._expire_session(self.user.id, manager)
+        self.assertNotIn(self.user.id, self.section.user_sessions)
+        manager.close.assert_called_once()
+
+
+class MainBotIntegrationTests(unittest.TestCase):
+    def test_private_menu_routes_to_private_section(self):
+        user = SimpleNamespace(id=123, language_code="ar")
+        with patch.object(bot.PRIVATE_SECTION, "send_menu", new_callable=AsyncMock) as send_menu:
+            asyncio.run(bot._send_menu_section(123, user, "private"))
+        send_menu.assert_awaited_once()
+        self.assertEqual(send_menu.await_args.args[:2], (123, user))
+
+
+if __name__ == "__main__":
+    unittest.main()

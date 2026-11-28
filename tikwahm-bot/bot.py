@@ -38,6 +38,7 @@ except ImportError:  # Firebase is optional for local/mock runs.
 from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
+from private_section import PrivateSection
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
@@ -2685,9 +2686,17 @@ async def _send_language_picker(chat_id, user, reply_to_message_id=None):
     )
 
 
+PRIVATE_SECTION = PrivateSection(bot, types, _send_rich_menu, _user_language)
+
+
 # ===== محتوى زري «القسم الخاص» و«قسم البحث» والانتقال إلى قسم التحميل =====
 async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
     language = _user_language(user)
+    if action == "private":
+        await PRIVATE_SECTION.send_menu(
+            chat_id, user, reply_to_message_id=reply_to_message_id, language=language
+        )
+        return
     if action == "home":
         await _send_welcome_menu(chat_id, user, reply_to_message_id, language)
         return
@@ -2738,12 +2747,18 @@ async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
 # ===== معالج أزرار أقسام القائمة الرئيسية =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("menu:")))
 async def menu_section_callback(call):
-    await bot.answer_callback_query(call.id)
     message = call.message
+    action = (call.data or "").removeprefix("menu:")
+    if action == "private" and getattr(message.chat, "type", None) != "private":
+        await bot.answer_callback_query(
+            call.id, text="افتح المحادثة الخاصة مع البوت.", show_alert=True
+        )
+        return
+    await bot.answer_callback_query(call.id)
     await _send_menu_section(
         message.chat.id,
         getattr(call, "from_user", None),
-        (call.data or "").removeprefix("menu:"),
+        action,
         reply_to_message_id=getattr(message, "message_id", None),
     )
 
@@ -3336,6 +3351,9 @@ async def handle_username_message(message):
             )
         return
 
+    if await PRIVATE_SECTION.handle_message(message, raw_text):
+        return
+
     pending_video_key = _pending_tiktok_download_key(message)
     video_url = _extract_tiktok_video_url(raw_text)
     if video_url:
@@ -3343,6 +3361,8 @@ async def handle_username_message(message):
             _TIKTOK_DOWNLOAD_PENDING.pop(pending_video_key, None)
             await _process_tiktok_video_message(message, video_url)
         else:
+            if await PRIVATE_SECTION.offer_video_actions(message, video_url):
+                return
             language = _user_language(getattr(message, "from_user", None))
             text = (
                 "To download a video, open the Download Section and press Download Video first."
@@ -3368,6 +3388,12 @@ async def handle_username_message(message):
         )
         return
     if menu_action is not None:
+        if (
+            menu_action == "private"
+            and getattr(getattr(message, "chat", None), "type", None) != "private"
+        ):
+            await bot.reply_to(message, "افتح المحادثة الخاصة مع البوت لاستخدام القسم الخاص.")
+            return
         await _send_menu_section(
             message.chat.id,
             getattr(message, "from_user", None),
