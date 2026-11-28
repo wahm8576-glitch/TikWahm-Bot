@@ -214,6 +214,7 @@ class PrivateSection:
         en = language == "en"
         text = (
             "Security notice: a TikTok Session ID or cookie can give access to your account. "
+            "All supported formats contain the same sensitive account-access credential. "
             "If you continue, you will send it through Telegram to the TikWahm bot server. "
             "The bot will keep it only in this process's memory, not a database, to verify the "
             "account and perform only the cleanup action you later confirm. We will try to delete "
@@ -223,7 +224,8 @@ class PrivateSection:
             "account, and never send a session in a group. Consider revoking the session in TikTok "
             "security settings after use."
             if en
-            else "تنبيه أمني: Session ID أو كوكيز TikTok قد تتيح الوصول إلى حسابك. إذا تابعت، "
+            else "تنبيه أمني: Session ID أو كوكيز TikTok قد تتيح الوصول إلى حسابك. كل التنسيقات "
+            "المقبولة تحتوي بيانات دخول حساسة بالصلاحية نفسها. إذا تابعت، "
             "فسترسلها عبر Telegram إلى خادم بوت TikWahm. سيحتفظ بها البوت في ذاكرة هذه العملية "
             "فقط، لا في قاعدة بيانات، للتحقق من الحساب وتنفيذ عملية التنظيف التي تؤكدها لاحقًا. "
             "سنحاول حذف رسالة الجلسة بعد استلامها، لكن Telegram قد يعالجها أو يحتفظ بها. سجّل "
@@ -282,10 +284,12 @@ class PrivateSection:
             await self.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    "Send your TikTok Session ID or TikTok cookie export in this private chat. "
+                    "Paste exactly as provided, in one of these formats: bare Session ID; full "
+                    "Cookie header/text; one cookie name=value per line; or JSON cookie export. "
                     "Use /cancel to cancel."
                     if en
-                    else "أرسل Session ID الخاص بـ TikTok أو تصدير كوكيز TikTok في هذه المحادثة الخاصة. "
+                    else "الصق البيانات كما نسختها بأحد التنسيقات: Session ID فقط، أو Cookie "
+                    "header/text كامل، أو كل كوكي في سطر بصيغة name=value، أو تصدير JSON للكوكيز. "
                     "اكتب /cancel للإلغاء."
                 ),
             )

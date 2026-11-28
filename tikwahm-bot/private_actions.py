@@ -28,6 +28,16 @@ ALLOWED_COOKIE_NAMES = frozenset(
 )
 
 
+COOKIE_NAME_MAP = {name.casefold(): name for name in ALLOWED_COOKIE_NAMES}
+COOKIE_NAME_MAP["session_key"] = "sessionid"
+
+
+def _canonical_cookie_name(name):
+    if not isinstance(name, str):
+        return ""
+    return COOKIE_NAME_MAP.get(name.strip().casefold(), "")
+
+
 def _safe_cookie_value(value):
     if not isinstance(value, str):
         return ""
@@ -38,25 +48,27 @@ def _safe_cookie_value(value):
 
 
 def _add_cookie(cookies, name, value):
-    if not isinstance(name, str):
-        return
-    name = name.strip()
-    if name == "session_key":
-        name = "sessionid"
-    if name not in ALLOWED_COOKIE_NAMES:
+    canonical_name = _canonical_cookie_name(name)
+    if not canonical_name:
         return
     value = _safe_cookie_value(value)
     if value:
-        cookies.setdefault(name, value)
+        cookies.setdefault(canonical_name, value)
 
 
 def _collect_json_cookies(obj, cookies):
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if key in ALLOWED_COOKIE_NAMES or key == "session_key":
+            if _canonical_cookie_name(key):
                 _add_cookie(cookies, key, value)
-        name = obj.get("name")
-        value = obj.get("value")
+        name = next(
+            (value for key, value in obj.items() if isinstance(key, str) and key.casefold() == "name"),
+            None,
+        )
+        value = next(
+            (value for key, value in obj.items() if isinstance(key, str) and key.casefold() == "value"),
+            None,
+        )
         if isinstance(name, str) and isinstance(value, str):
             _add_cookie(cookies, name, value)
         for value in obj.values():
@@ -82,16 +94,27 @@ def parse_auth_input(raw_text):
             pass
 
     for line in text.splitlines():
-        clean = line.strip()
+        clean = line.lstrip("\ufeff").strip()
         if not clean or clean.startswith("#"):
             continue
-        if clean.lower().startswith("cookie:"):
+        cookie_header = re.match(r"(?i)^cookie\s*header\s*[:=]\s*(.*)$", clean)
+        if cookie_header:
+            clean = cookie_header.group(1).strip()
+        elif clean.lower().startswith("cookie:"):
             clean = clean.split(":", 1)[1].strip()
-        if clean.lower().startswith("cookie header"):
+        session_label = re.match(
+            r"(?i)^(?:session\s*id|session_key)\s*[:=]\s*(\S+)$", clean
+        )
+        if session_label:
+            _add_cookie(cookies, "sessionid", session_label.group(1))
             continue
         for part in clean.split(";"):
             part = part.strip()
             if "=" not in part:
+                if ":" in part:
+                    name, value = part.split(":", 1)
+                    if _canonical_cookie_name(name):
+                        _add_cookie(cookies, name, value)
                 continue
             name, value = part.split("=", 1)
             _add_cookie(cookies, name, value)

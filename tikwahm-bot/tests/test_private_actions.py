@@ -70,7 +70,7 @@ class FakeBot:
 class PrivateActionParsingTests(unittest.TestCase):
     def test_cookie_header_keeps_only_tiktok_session_allowlist(self):
         parsed = parse_auth_input(
-            "sessionid=session-value-123456; sessionid_ss=other-value-123456; "
+            "Cookie: sessionid=session-value-123456; sessionid_ss=other-value-123456; "
             "unrelated=not-forwarded; tt_csrf_token=csrf-value"
         )
         self.assertEqual(
@@ -96,6 +96,31 @@ class PrivateActionParsingTests(unittest.TestCase):
             parse_auth_input("too-short")
         with self.assertRaises(ValueError):
             parse_auth_input("x" * 100_001)
+
+    def test_cookie_header_label_and_individual_cookie_lines_are_supported(self):
+        header = parse_auth_input(
+            "Cookie Header: SESSIONID=session-value-123456; SID_TT=side-cookie; "
+            "analytics_cookie=ignored"
+        )
+        self.assertEqual(header["cookies"]["sessionid"], "session-value-123456")
+        self.assertEqual(header["cookies"]["sid_tt"], "side-cookie")
+        self.assertNotIn("analytics_cookie", header["cookies"])
+
+        lines = parse_auth_input(
+            "sessionid=session-value-123456\nsessionid_ss=ss-value-123456\n"
+            "TT_CSRF_TOKEN=csrf-token"
+        )
+        self.assertEqual(lines["cookies"]["sessionid_ss"], "ss-value-123456")
+        self.assertEqual(lines["cookies"]["tt_csrf_token"], "csrf-token")
+
+    def test_labeled_session_id_and_case_varied_json_export_are_supported(self):
+        labeled = parse_auth_input("Session ID: labeled-session-123456")
+        self.assertEqual(labeled["cookies"]["sessionid"], "labeled-session-123456")
+
+        exported = parse_auth_input(
+            '{"Cookies":[{"Name":"SESSIONID","Value":"json-session-123456"}]}'
+        )
+        self.assertEqual(exported["cookies"]["sessionid"], "json-session-123456")
 
     def test_extracts_unique_video_ids_and_obeys_limit(self):
         text = (
@@ -216,6 +241,13 @@ class PrivateSectionTests(unittest.TestCase):
             button.callback_data == "private:consent"
             for row in buttons.keyboard for button in row
         ))
+
+    def test_session_prompt_lists_copy_paste_formats_after_consent(self):
+        self.run_async(self.section.callback(self.call("private:connect")))
+        self.run_async(self.section.callback(self.call("private:consent")))
+        prompt = self.fake_bot.send_message.await_args.kwargs["text"]
+        for label in ("Session ID", "Cookie", "name=value", "JSON"):
+            self.assertIn(label, prompt)
 
     def test_group_callback_cannot_start_session_flow(self):
         self.run_async(
