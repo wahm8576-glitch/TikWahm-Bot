@@ -347,6 +347,12 @@ class MainBotIntegrationTests(unittest.TestCase):
         send_menu.assert_awaited_once()
         self.assertEqual(send_menu.await_args.args[:2], (123, user))
 
+    def test_docker_image_copies_private_modules(self):
+        dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+        content = dockerfile.read_text(encoding="utf-8")
+        self.assertIn("COPY private_actions.py ./private_actions.py", content)
+        self.assertIn("COPY private_section.py ./private_section.py", content)
+
 
 if __name__ == "__main__":
     unittest.main()
