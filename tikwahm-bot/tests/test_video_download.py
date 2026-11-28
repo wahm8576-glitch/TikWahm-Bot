@@ -167,17 +167,17 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         rich_message = json.loads(params["rich_message"])
         self.assertTrue(rich_message["is_rtl"])
         paragraphs = [block["text"] for block in rich_message["blocks"] if block["type"] == "paragraph"]
-        self.assertEqual(paragraphs[0], "• مرحباً °~ Test User° في بوت معلومات تيك توك 🤖")
+        self.assertEqual(paragraphs[0], "• مرحباً Test User 👋 في بوت معلومات تيك توك")
         self.assertEqual(paragraphs[1], bot._WELCOME_COPY["ar"]["description"])
         self.assertEqual(paragraphs[2:], ["أرسل يوزر أو رابط مقطع.", "يمكنك استخدام الأقسام من الأزرار بالأسفل."])
         rows = [block["buttons"] for block in rich_message["blocks"] if block["type"] == "buttons"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["القسم الخاص"], ["قسم التحميل", "قسم البحث"], ["العربية", "English"]],
+            [["القسم الخاص"], ["قسم التحميل", "قسم البحث"], ["تغيير اللغة"]],
         )
         self.assertEqual(
             [[button["callback_data"] for button in row] for row in rows],
-            [["menu:private"], ["menu:download", "menu:search"], ["lang:ar", "lang:en"]],
+            [["menu:private"], ["menu:download", "menu:search"], ["lang:choose"]],
         )
 
     def test_download_section_keeps_photos_stories_then_video_then_back(self):
@@ -212,7 +212,7 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         self.assertEqual(bot._USER_LANGUAGE_OVERRIDES[505], "en")
         rich_message = json.loads(request.call_args.kwargs["params"]["rich_message"])
         self.assertFalse(rich_message["is_rtl"])
-        self.assertEqual(rich_message["blocks"][0]["text"], "• Welcome °~ Taylor° to the TikTok Info Bot 🤖")
+        self.assertEqual(rich_message["blocks"][0]["text"], "• Welcome Taylor 👋 to the TikTok Info Bot")
 
     def test_video_button_asks_for_link_with_force_reply(self):
         call = SimpleNamespace(

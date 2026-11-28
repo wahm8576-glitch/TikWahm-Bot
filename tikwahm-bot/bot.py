@@ -2437,7 +2437,7 @@ _USER_LANGUAGE_OVERRIDES = {}
 
 _WELCOME_COPY = {
     "ar": {
-        "greeting": "• مرحباً °~ {name}° في بوت معلومات تيك توك 🤖",
+        "greeting": "• مرحباً {name} 👋 في بوت معلومات تيك توك",
         "description": (
             "بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
             "والمتقدمة للحسابات، وتحميل الفيديوهات والصور والستوري والموسيقى، واستخدام أدوات "
@@ -2447,13 +2447,12 @@ _WELCOME_COPY = {
         "send": "أرسل يوزر أو رابط مقطع.",
         "sections": "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
         "private": "القسم الخاص",
-        "download": "قسم التحميل",
         "search": "قسم البحث",
-        "arabic": "العربية",
-        "english": "English",
+        "download": "قسم التحميل",
+        "change_language": "تغيير اللغة",
     },
     "en": {
-        "greeting": "• Welcome °~ {name}° to the TikTok Info Bot 🤖",
+        "greeting": "• Welcome {name} 👋 to the TikTok Info Bot",
         "description": (
             "An advanced bot with a powerful set of TikTok tools. Get public and advanced "
             "account information, download videos, photos, stories, and music, use account "
@@ -2463,10 +2462,24 @@ _WELCOME_COPY = {
         "send": "Send a username or a video link.",
         "sections": "Use the sections from the buttons below.",
         "private": "Private Section",
-        "download": "Download Section",
         "search": "Search Section",
+        "download": "Download Section",
+        "change_language": "Change language",
+    },
+}
+
+_LANGUAGE_COPY = {
+    "ar": {
+        "prompt": "اختر اللغة التي تريد استخدامها:",
         "arabic": "العربية",
         "english": "English",
+        "back": "رجوع",
+    },
+    "en": {
+        "prompt": "Choose the language you want to use:",
+        "arabic": "العربية",
+        "english": "English",
+        "back": "Back",
     },
 }
 
@@ -2523,14 +2536,28 @@ def _welcome_rich_message(user, language):
             {"type": "paragraph", "text": copy["send"]},
             {"type": "paragraph", "text": copy["sections"]},
             _rich_buttons_block(_rich_button(copy["private"], "menu:private")),
+            # RTL rendering mirrors the pair; this payload displays search on the left.
             _rich_buttons_block(
                 _rich_button(copy["download"], "menu:download"),
                 _rich_button(copy["search"], "menu:search"),
             ),
+            _rich_buttons_block(_rich_button(copy["change_language"], "lang:choose")),
+        ],
+        "is_rtl": language == "ar",
+    }
+
+
+def _language_rich_message(language):
+    language = language if language in _LANGUAGE_COPY else "ar"
+    copy = _LANGUAGE_COPY[language]
+    return {
+        "blocks": [
+            {"type": "paragraph", "text": copy["prompt"]},
             _rich_buttons_block(
                 _rich_button(copy["arabic"], "lang:ar"),
                 _rich_button(copy["english"], "lang:en"),
             ),
+            _rich_buttons_block(_rich_button(copy["back"], "menu:home")),
         ],
         "is_rtl": language == "ar",
     }
@@ -2638,15 +2665,23 @@ async def menu_section_callback(call):
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("lang:")))
 async def language_callback(call):
     language = (call.data or "").removeprefix("lang:")
+    user = getattr(call, "from_user", None)
+    message = call.message
+    if language == "choose":
+        await bot.answer_callback_query(call.id)
+        await _send_rich_menu(
+            message.chat.id,
+            _language_rich_message(_user_language(user)),
+            reply_to_message_id=getattr(message, "message_id", None),
+        )
+        return
     if language not in _WELCOME_COPY:
         await bot.answer_callback_query(call.id, text="Unsupported language." if language == "en" else "لغة غير مدعومة.")
         return
-    user = getattr(call, "from_user", None)
     user_id = getattr(user, "id", None)
     if user_id is not None:
         _USER_LANGUAGE_OVERRIDES[user_id] = language
     await bot.answer_callback_query(call.id)
-    message = call.message
     await _send_welcome_menu(
         message.chat.id,
         user,
