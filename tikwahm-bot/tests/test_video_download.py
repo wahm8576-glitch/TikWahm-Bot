@@ -156,7 +156,7 @@ class TikTokVideoDownloadTests(unittest.TestCase):
             ["استئناف", "إلغاء"],
         )
 
-    def test_welcome_has_personalized_arabic_copy_and_requested_button_rows(self):
+    def test_welcome_has_personalized_copy_and_separate_reply_keyboard(self):
         message = self.message()
         with patch.object(bot.apihelper, "_make_request", return_value={"message_id": 202}) as request:
             self.arun(bot.send_welcome(message))
@@ -170,15 +170,18 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         self.assertEqual(paragraphs[0], "• مرحباً Test User 👋 في بوت معلومات تيك توك")
         self.assertEqual(paragraphs[1], bot._WELCOME_COPY["ar"]["description"])
         self.assertEqual(paragraphs[2:], ["أرسل يوزر أو رابط مقطع.", "يمكنك استخدام الأقسام من الأزرار بالأسفل."])
-        rows = [block["buttons"] for block in rich_message["blocks"] if block["type"] == "buttons"]
+        self.assertEqual(
+            [block for block in rich_message["blocks"] if block["type"] == "buttons"],
+            [],
+        )
+        reply_markup = json.loads(params["reply_markup"])
+        rows = reply_markup["keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["القسم الخاص"], ["قسم التحميل", "قسم البحث"], ["تغيير اللغة"]],
+            [["القسم الخاص"], ["قسم البحث", "قسم التحميل"], ["تغيير اللغة"]],
         )
-        self.assertEqual(
-            [[button["callback_data"] for button in row] for row in rows],
-            [["menu:private"], ["menu:download", "menu:search"], ["lang:choose"]],
-        )
+        self.assertTrue(reply_markup["resize_keyboard"])
+        self.assertFalse(reply_markup["one_time_keyboard"])
 
     def test_download_section_keeps_photos_stories_then_video_then_back(self):
         call = SimpleNamespace(

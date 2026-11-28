@@ -2538,20 +2538,35 @@ def _welcome_rich_message(user, language):
             {"type": "paragraph", "text": copy["description"]},
             {"type": "paragraph", "text": copy["send"]},
             {"type": "paragraph", "text": copy["sections"]},
-            _rich_buttons_block(
-                _rich_button(copy["private"], "menu:private", style=None)
-            ),
-            # RTL rendering mirrors the pair; this payload displays search on the left.
-            _rich_buttons_block(
-                _rich_button(copy["download"], "menu:download", style=None),
-                _rich_button(copy["search"], "menu:search", style=None),
-            ),
-            _rich_buttons_block(
-                _rich_button(copy["change_language"], "lang:choose", style=None)
-            ),
         ],
         "is_rtl": language == "ar",
     }
+
+
+def _welcome_reply_keyboard(language):
+    language = language if language in _WELCOME_COPY else "ar"
+    copy = _WELCOME_COPY[language]
+    keyboard = types.ReplyKeyboardMarkup(
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        is_persistent=True,
+    )
+    keyboard.row(types.KeyboardButton(copy["private"]))
+    keyboard.row(
+        types.KeyboardButton(copy["search"]),
+        types.KeyboardButton(copy["download"]),
+    )
+    keyboard.row(types.KeyboardButton(copy["change_language"]))
+    return keyboard
+
+
+def _welcome_button_action(text, language):
+    language = language if language in _WELCOME_COPY else "ar"
+    text = str(text or "").strip()
+    for action in ("private", "search", "download", "change_language"):
+        if text == _WELCOME_COPY[language][action]:
+            return action
+    return None
 
 
 def _language_rich_message(language):
@@ -2587,13 +2602,17 @@ def _download_rich_message(language):
     }
 
 
-async def _send_rich_menu(chat_id, rich_message, reply_to_message_id=None):
+async def _send_rich_menu(
+    chat_id, rich_message, reply_to_message_id=None, reply_markup=None
+):
     params = {
         "chat_id": chat_id,
         "rich_message": json.dumps(rich_message, ensure_ascii=False),
     }
     if reply_to_message_id is not None:
         params["reply_parameters"] = json.dumps({"message_id": reply_to_message_id})
+    if reply_markup is not None:
+        params["reply_markup"] = reply_markup.to_json()
     await asyncio.to_thread(
         apihelper._make_request,
         BOT_TOKEN,
@@ -2609,25 +2628,27 @@ async def _send_welcome_menu(chat_id, user, reply_to_message_id=None, language=N
         chat_id,
         _welcome_rich_message(user, language),
         reply_to_message_id=reply_to_message_id,
+        reply_markup=_welcome_reply_keyboard(language),
     )
 
 
-@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("menu:")))
-async def menu_section_callback(call):
-    await bot.answer_callback_query(call.id)
-    message = call.message
-    user = getattr(call, "from_user", None)
+async def _send_language_picker(chat_id, user, reply_to_message_id=None):
     language = _user_language(user)
-    action = (call.data or "").removeprefix("menu:")
-    reply_to_message_id = getattr(message, "message_id", None)
+    await _send_rich_menu(
+        chat_id,
+        _language_rich_message(language),
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
+async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
+    language = _user_language(user)
     if action == "home":
-        await _send_welcome_menu(
-            message.chat.id, user, reply_to_message_id=reply_to_message_id, language=language
-        )
+        await _send_welcome_menu(chat_id, user, reply_to_message_id, language)
         return
     if action == "download":
         await _send_rich_menu(
-            message.chat.id,
+            chat_id,
             _download_rich_message(language),
             reply_to_message_id=reply_to_message_id,
         )
@@ -2663,9 +2684,21 @@ async def menu_section_callback(call):
 
     buttons.append(_rich_buttons_block(_rich_button(back_text, "menu:home")))
     await _send_rich_menu(
-        message.chat.id,
+        chat_id,
         {"blocks": [{"type": "paragraph", "text": text}, *buttons], "is_rtl": language == "ar"},
         reply_to_message_id=reply_to_message_id,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("menu:")))
+async def menu_section_callback(call):
+    await bot.answer_callback_query(call.id)
+    message = call.message
+    await _send_menu_section(
+        message.chat.id,
+        getattr(call, "from_user", None),
+        (call.data or "").removeprefix("menu:"),
+        reply_to_message_id=getattr(message, "message_id", None),
     )
 
 
@@ -2676,9 +2709,9 @@ async def language_callback(call):
     message = call.message
     if language == "choose":
         await bot.answer_callback_query(call.id)
-        await _send_rich_menu(
+        await _send_language_picker(
             message.chat.id,
-            _language_rich_message(_user_language(user)),
+            user,
             reply_to_message_id=getattr(message, "message_id", None),
         )
         return
@@ -3268,6 +3301,24 @@ async def handle_username_message(message):
         await bot.reply_to(
             message,
             "أرسل رابط فيديو TikTok صالحًا مثل https://vm.tiktok.com/…",
+        )
+        return
+
+    language = _user_language(getattr(message, "from_user", None))
+    menu_action = _welcome_button_action(raw_text, language)
+    if menu_action == "change_language":
+        await _send_language_picker(
+            message.chat.id,
+            getattr(message, "from_user", None),
+            reply_to_message_id=getattr(message, "message_id", None),
+        )
+        return
+    if menu_action is not None:
+        await _send_menu_section(
+            message.chat.id,
+            getattr(message, "from_user", None),
+            menu_action,
+            reply_to_message_id=getattr(message, "message_id", None),
         )
         return
 
