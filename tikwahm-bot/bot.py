@@ -2280,6 +2280,7 @@ async def send_welcome(message):
         message.chat.id,
         user,
         reply_to_message_id=getattr(message, "message_id", None),
+        clear_legacy_reply_keyboard=True,
     )
 
 
@@ -2446,10 +2447,10 @@ _WELCOME_COPY = {
         ),
         "send": "أرسل يوزر أو رابط مقطع.",
         "sections": "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
-        "private": "القسم الخاص",
-        "search": "قسم البحث",
-        "download": "قسم التحميل",
-        "change_language": "تغيير اللغة",
+        "private": "القسم الخاص 🔐",
+        "search": "قسم البحث 🪐",
+        "download": "قسم التحميل ⬇️",
+        "change_language": "تغيير اللغة 🌐",
     },
     "en": {
         "greeting": "• Welcome {name} 👋 to the TikTok Info Bot",
@@ -2461,10 +2462,10 @@ _WELCOME_COPY = {
         ),
         "send": "Send a username or a video link.",
         "sections": "Use the sections from the buttons below.",
-        "private": "Private Section",
-        "search": "Search Section",
-        "download": "Download Section",
-        "change_language": "Change language",
+        "private": "Private Section 🔐",
+        "search": "Search Section 🪐",
+        "download": "Download Section ⬇️",
+        "change_language": "Change language 🌐",
     },
 }
 
@@ -2543,28 +2544,53 @@ def _welcome_rich_message(user, language):
     }
 
 
-def _welcome_reply_keyboard(language):
+def _welcome_inline_keyboard(language):
     language = language if language in _WELCOME_COPY else "ar"
     copy = _WELCOME_COPY[language]
-    keyboard = types.ReplyKeyboardMarkup(
-        resize_keyboard=True,
-        one_time_keyboard=False,
-        is_persistent=True,
-    )
-    keyboard.row(types.KeyboardButton(copy["private"]))
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
+    keyboard.row(types.InlineKeyboardButton(
+        copy["private"], callback_data="menu:private"
+    ))
     keyboard.row(
-        types.KeyboardButton(copy["search"]),
-        types.KeyboardButton(copy["download"]),
+        types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
+        types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
     )
-    keyboard.row(types.KeyboardButton(copy["change_language"]))
+    keyboard.row(types.InlineKeyboardButton(
+        copy["change_language"], callback_data="lang:choose"
+    ))
     return keyboard
+
+
+async def _remove_legacy_reply_keyboard(chat_id):
+    try:
+        cleanup_message = await bot.send_message(
+            chat_id=chat_id,
+            text="\u2063",
+            reply_markup=types.ReplyKeyboardRemove(),
+        )
+        cleanup_message_id = getattr(cleanup_message, "message_id", None)
+        if cleanup_message_id is not None:
+            try:
+                await bot.delete_message(chat_id, cleanup_message_id)
+            except Exception as exc:
+                print(
+                    "Legacy reply keyboard cleanup message deletion failed: "
+                    f"{type(exc).__name__}",
+                    flush=True,
+                )
+    except Exception as exc:
+        print(
+            f"Legacy reply keyboard removal failed: {type(exc).__name__}",
+            flush=True,
+        )
 
 
 def _welcome_button_action(text, language):
     language = language if language in _WELCOME_COPY else "ar"
     text = str(text or "").strip()
     for action in ("private", "search", "download", "change_language"):
-        if text == _WELCOME_COPY[language][action]:
+        label = _WELCOME_COPY[language][action]
+        if text in {label, label.rsplit(" ", 1)[0]}:
             return action
     return None
 
@@ -2622,13 +2648,21 @@ async def _send_rich_menu(
     )
 
 
-async def _send_welcome_menu(chat_id, user, reply_to_message_id=None, language=None):
+async def _send_welcome_menu(
+    chat_id,
+    user,
+    reply_to_message_id=None,
+    language=None,
+    clear_legacy_reply_keyboard=False,
+):
     language = language or _user_language(user)
+    if clear_legacy_reply_keyboard:
+        await _remove_legacy_reply_keyboard(chat_id)
     await _send_rich_menu(
         chat_id,
         _welcome_rich_message(user, language),
         reply_to_message_id=reply_to_message_id,
-        reply_markup=_welcome_reply_keyboard(language),
+        reply_markup=_welcome_inline_keyboard(language),
     )
 
 

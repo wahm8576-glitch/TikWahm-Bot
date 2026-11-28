@@ -48,34 +48,36 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertIn("مجموعة قوية من أدوات TikTok", paragraphs[1])
         self.assertEqual(paragraphs[2], "أرسل يوزر أو رابط مقطع.")
         self.assertEqual(self.button_rows(message), [])
-        keyboard = bot._welcome_reply_keyboard("ar")
-        rows = keyboard.keyboard
+        keyboard = bot._welcome_inline_keyboard("ar")
+        rows = keyboard.to_dict()["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["القسم الخاص"], ["قسم البحث", "قسم التحميل"], ["تغيير اللغة"]],
+            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
         )
-        self.assertTrue(keyboard.resize_keyboard)
-        self.assertFalse(keyboard.one_time_keyboard)
-        self.assertTrue(keyboard.is_persistent)
+        self.assertEqual(
+            [[button["callback_data"] for button in row] for row in rows],
+            [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
+        )
+        self.assertEqual(bot._welcome_button_action("قسم البحث 🪐", "ar"), "search")
+        self.assertEqual(bot._welcome_button_action("قسم التحميل ⬇️", "ar"), "download")
+        self.assertEqual(bot._welcome_button_action("تغيير اللغة 🌐", "ar"), "change_language")
         self.assertEqual(bot._welcome_button_action("قسم البحث", "ar"), "search")
-        self.assertEqual(bot._welcome_button_action("قسم التحميل", "ar"), "download")
-        self.assertEqual(bot._welcome_button_action("تغيير اللغة", "ar"), "change_language")
         self.assertIsNone(bot._welcome_button_action("تحميل الفيديو", "ar"))
 
-    def test_english_reply_keyboard_preserves_layout_and_button_actions(self):
-        keyboard = bot._welcome_reply_keyboard("en")
+    def test_english_inline_keyboard_preserves_layout_and_button_actions(self):
+        keyboard = bot._welcome_inline_keyboard("en")
         self.assertEqual(
-            [[button["text"] for button in row] for row in keyboard.keyboard],
-            [["Private Section"], ["Search Section", "Download Section"], ["Change language"]],
+            [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
+            [["Private Section 🔐"], ["Search Section 🪐", "Download Section ⬇️"], ["Change language 🌐"]],
         )
         self.assertEqual(
-            bot._welcome_button_action("Change language", "en"), "change_language"
+            bot._welcome_button_action("Change language 🌐", "en"), "change_language"
         )
 
-    def test_reply_keyboard_text_routes_to_matching_menu_section(self):
+    def test_legacy_menu_text_routes_to_matching_menu_section(self):
         user = SimpleNamespace(id=404, first_name="وهم", language_code="ar")
         message = SimpleNamespace(
-            text="قسم البحث",
+            text="قسم البحث 🪐",
             from_user=user,
             chat=SimpleNamespace(id=202, type="private"),
             message_id=303,
@@ -95,7 +97,7 @@ class WelcomeMenuTests(unittest.TestCase):
             202, user, "search", reply_to_message_id=303
         )
 
-    def test_welcome_sender_attaches_keyboard_as_reply_markup(self):
+    def test_welcome_sender_attaches_inline_keyboard_as_reply_markup(self):
         user = SimpleNamespace(id=101, first_name="وهم", language_code="ar")
         with patch.object(bot, "_send_rich_menu", new_callable=AsyncMock) as send_menu:
             self.arun(bot._send_welcome_menu(202, user, reply_to_message_id=303))
@@ -105,12 +107,12 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertEqual(send_menu.await_args.kwargs["reply_to_message_id"], 303)
         keyboard = send_menu.await_args.kwargs["reply_markup"]
         self.assertEqual(
-            [[button["text"] for button in row] for row in keyboard.keyboard],
-            [["القسم الخاص"], ["قسم البحث", "قسم التحميل"], ["تغيير اللغة"]],
+            [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
+            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
         )
 
-    def test_rich_sender_serializes_reply_keyboard_separately(self):
-        keyboard = bot._welcome_reply_keyboard("ar")
+    def test_rich_sender_serializes_inline_keyboard_separately(self):
+        keyboard = bot._welcome_inline_keyboard("ar")
         with patch.object(bot.apihelper, "_make_request") as make_request:
             self.arun(
                 bot._send_rich_menu(
@@ -125,7 +127,38 @@ class WelcomeMenuTests(unittest.TestCase):
             json.loads(params["reply_markup"]),
             json.loads(keyboard.to_json()),
         )
+        self.assertIn("inline_keyboard", json.loads(params["reply_markup"]))
+        self.assertNotIn("keyboard", json.loads(params["reply_markup"]))
         self.assertNotIn("buttons", json.loads(params["rich_message"])["blocks"][0])
+
+    def test_start_removes_legacy_reply_keyboard_before_welcome(self):
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=101, first_name="وهم", language_code="ar"),
+            chat=SimpleNamespace(id=202),
+            message_id=303,
+        )
+        with patch.object(
+            bot, "_remove_legacy_reply_keyboard", new_callable=AsyncMock
+        ) as remove_keyboard, patch.object(
+            bot, "_send_rich_menu", new_callable=AsyncMock
+        ) as send_menu:
+            self.arun(bot.send_welcome(message))
+
+        remove_keyboard.assert_awaited_once_with(202)
+        self.assertIn("inline_keyboard", send_menu.await_args.kwargs["reply_markup"].to_dict())
+
+    def test_legacy_keyboard_cleanup_deletes_its_invisible_message(self):
+        cleanup_message = SimpleNamespace(message_id=404)
+        with patch.object(
+            bot.bot, "send_message", new_callable=AsyncMock, return_value=cleanup_message
+        ) as send_message, patch.object(
+            bot.bot, "delete_message", new_callable=AsyncMock
+        ) as delete_message:
+            self.arun(bot._remove_legacy_reply_keyboard(202))
+
+        send_message.assert_awaited_once()
+        self.assertIsInstance(send_message.await_args.kwargs["reply_markup"], bot.types.ReplyKeyboardRemove)
+        delete_message.assert_awaited_once_with(202, 404)
 
     def test_language_picker_offers_arabic_and_english_separately(self):
         message = bot._language_rich_message("ar")
