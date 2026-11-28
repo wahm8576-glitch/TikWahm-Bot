@@ -1265,6 +1265,7 @@ async def _send_rich_progress_message(message, text: str):
     return types.Message.de_json(result)
 
 
+# ===== زر إعادة المحاولة لنتيجة البحث =====
 def _retry_markup(username: str):
     markup = types.InlineKeyboardMarkup()
     markup.add(
@@ -1973,6 +1974,7 @@ def _tiktok_progress_text(phase, frame=0, percent=None, paused=False):
     return f"⏳ {phase}\n[{bar}]"
 
 
+# ===== أزرار التحكم بتنزيل الفيديو: إيقاف مؤقت / استئناف / إلغاء =====
 def _tiktok_download_keyboard(session_id, language="ar", allow_pause=False, paused=False):
     language = "en" if language == "en" else "ar"
     markup = types.InlineKeyboardMarkup(row_width=2)
@@ -2436,6 +2438,7 @@ async def inline_query_handler(query):
 
 _USER_LANGUAGE_OVERRIDES = {}
 
+# ===== القائمة الرئيسية: نصوص أزرار القسم الخاص والبحث والتنزيل واللغة =====
 _WELCOME_COPY = {
     "ar": {
         "greeting": "• مرحباً {name} 👋 في بوت معلومات تيك توك",
@@ -2469,6 +2472,7 @@ _WELCOME_COPY = {
     },
 }
 
+# ===== زر اختيار اللغة: النصوص وخيارات العربية والإنجليزية =====
 _LANGUAGE_COPY = {
     "ar": {
         "prompt": "اختر اللغة التي تريد استخدامها:",
@@ -2484,6 +2488,7 @@ _LANGUAGE_COPY = {
     },
 }
 
+# ===== زر قسم التحميل: خيارات الصور والستوري والفيديو والرجوع =====
 _DOWNLOAD_COPY = {
     "ar": {
         "text": (
@@ -2548,13 +2553,16 @@ def _welcome_inline_keyboard(language):
     language = language if language in _WELCOME_COPY else "ar"
     copy = _WELCOME_COPY[language]
     keyboard = types.InlineKeyboardMarkup(row_width=2)
+    # زر «القسم الخاص» يظهر منفردًا في صف.
     keyboard.row(types.InlineKeyboardButton(
         copy["private"], callback_data="menu:private"
     ))
+    # زرا البحث والتنزيل يظهران جنبًا إلى جنب.
     keyboard.row(
         types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
         types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
     )
+    # زر تغيير اللغة في صف مستقل أسفل القائمة.
     keyboard.row(types.InlineKeyboardButton(
         copy["change_language"], callback_data="lang:choose"
     ))
@@ -2595,6 +2603,7 @@ def _welcome_button_action(text, language):
     return None
 
 
+# ===== قائمة زر تغيير اللغة وخيارات العربية والإنجليزية =====
 def _language_rich_message(language):
     language = language if language in _LANGUAGE_COPY else "ar"
     copy = _LANGUAGE_COPY[language]
@@ -2611,6 +2620,7 @@ def _language_rich_message(language):
     }
 
 
+# ===== قائمة زر قسم التحميل وخيارات المحتوى والرجوع =====
 def _download_rich_message(language):
     language = language if language in _DOWNLOAD_COPY else "ar"
     copy = _DOWNLOAD_COPY[language]
@@ -2675,6 +2685,7 @@ async def _send_language_picker(chat_id, user, reply_to_message_id=None):
     )
 
 
+# ===== محتوى زري «القسم الخاص» و«قسم البحث» والانتقال إلى قسم التحميل =====
 async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
     language = _user_language(user)
     if action == "home":
@@ -2724,6 +2735,7 @@ async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
     )
 
 
+# ===== معالج أزرار أقسام القائمة الرئيسية =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("menu:")))
 async def menu_section_callback(call):
     await bot.answer_callback_query(call.id)
@@ -2736,6 +2748,7 @@ async def menu_section_callback(call):
     )
 
 
+# ===== معالج زر تغيير اللغة وخياري العربية والإنجليزية =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("lang:")))
 async def language_callback(call):
     language = (call.data or "").removeprefix("lang:")
@@ -2764,6 +2777,7 @@ async def language_callback(call):
     )
 
 
+# ===== أزرار تحميل الصور والستوري (غير متاحة حاليًا) =====
 @bot.callback_query_handler(
     func=lambda call: bool(call.data and call.data in {"download:photos", "download:stories"})
 )
@@ -2777,6 +2791,7 @@ async def unavailable_download_callback(call):
     await bot.answer_callback_query(call.id, text=text, show_alert=True)
 
 
+# ===== زر تحميل الفيديو: طلب رابط TikTok =====
 @bot.callback_query_handler(
     func=lambda call: bool(call.data and call.data in {"download:video", "video:download"})
 )
@@ -2881,6 +2896,7 @@ async def country_subscription_command(message):
     )
 
 
+# ===== زر نتيجة البحث: عرض دولة الحساب الأصلية =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("country:")))
 async def country_button_callback(call):
     lookup_id = (call.data or "").removeprefix("country:")
@@ -2944,6 +2960,7 @@ async def country_button_callback(call):
     )
 
 
+# ===== زرا قوائم المتابعين والحسابات التي يتابعها =====
 async def _bridgly_list_button_callback(call, list_kind):
     prefix = "followers:" if list_kind == "followers" else "following:"
     lookup_id = (call.data or "").removeprefix(prefix)
@@ -3064,6 +3081,7 @@ async def _bridgly_list_button_callback(call, list_kind):
         )
 
 
+# ===== معالجا زري المتابعين والحسابات التي يتابعها =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("followers:")))
 async def followers_button_callback(call):
     await _bridgly_list_button_callback(call, "followers")
@@ -3074,6 +3092,7 @@ async def following_button_callback(call):
     await _bridgly_list_button_callback(call, "following")
 
 
+# ===== زر الموافقة على الشروط قبل متابعة اشتراك الدولة والقوائم =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("country_agree:")))
 async def country_agree_to_terms_callback(call):
     lookup_id = (call.data or "").removeprefix("country_agree:")
@@ -3222,6 +3241,7 @@ async def country_successful_payment(message):
             await _send_original_country_photo(message.chat.id, lookup)
 
 
+# ===== معالج أزرار إدارة إعدادات إتاحة الدولة والسعر =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("country_admin:")))
 async def country_admin_callback(call):
     global _ADMIN_PENDING_PRICE_USER_ID
@@ -3374,6 +3394,7 @@ async def handle_username_message(message):
     await _start_username_search(message, username)
 
 
+# ===== معالج زر إعادة المحاولة في نتيجة البحث =====
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("retry:")))
 async def retry_lookup_callback(call):
     username = normalize_username((call.data or "").removeprefix("retry:"))
@@ -3490,6 +3511,7 @@ _MAX_COUNTRY_STARS_PRICE = 10_000
 _COUNTRY_SUBSCRIPTION_PERIOD_SECONDS = 2_592_000
 
 
+# ===== لوحة أزرار نتيجة البحث: الدولة والمتابعون والحسابات التي يتابعها =====
 def _country_button_markup(lookup_id, include_country=True):
     markup = types.InlineKeyboardMarkup()
     if include_country:
@@ -3507,6 +3529,7 @@ def _country_button_markup(lookup_id, include_country=True):
     return markup
 
 
+# ===== أزرار لوحة الإدارة: المجاني والمدفوع وتحديد السعر =====
 def _country_admin_markup():
     markup = types.InlineKeyboardMarkup()
     markup.row(
@@ -4248,6 +4271,7 @@ def _format_followers_message(username, users):
     return _format_bridgly_list_text(username, users, "followers")
 
 
+# ===== زر الاشتراك لفتح القوائم الكاملة والدولة =====
 def _bridgly_list_unlock_markup(lookup_id):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
@@ -4566,6 +4590,7 @@ def _country_terms_text(price=None):
     )
 
 
+# ===== زر الموافقة على الشروط قبل الانتقال إلى الاشتراك =====
 def _country_terms_markup(lookup_id):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
@@ -4574,6 +4599,7 @@ def _country_terms_markup(lookup_id):
     return markup
 
 
+# ===== زر رابط فاتورة الاشتراك الشهري بالنجوم =====
 def _country_invoice_markup(invoice_link, price):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton(
