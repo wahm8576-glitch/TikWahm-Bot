@@ -21,6 +21,16 @@ ALLOWED_COOKIE_NAMES = frozenset(
         "sessionid",
         "sessionid_ss",
         "sid_tt",
+        "sid_guard",
+        "uid_tt",
+        "uid_tt_ss",
+        "sid_ucp_v1",
+        "ssid_ucp_v1",
+        "passport_auth_status",
+        "passport_auth_status_ss",
+        "passport_csrf_token",
+        "passport_csrf_token_default",
+        "tt_chain_token",
         "tt_csrf_token",
         "msToken",
         "ttwid",
@@ -226,9 +236,24 @@ class TikTokManager:
             data = payload.get("data")
             if not isinstance(data, dict):
                 continue
-            success = payload.get("message") == "success" or payload.get("status_code") in (0, "0")
+            status_code = payload.get("status_code", payload.get("statusCode"))
+            message = str(payload.get("message") or payload.get("status_msg") or "").strip().casefold()
+            success = message == "success" or status_code in (0, "0")
             if not success:
-                continue
+                explicit_failure = (
+                    status_code not in (None, "", 0, "0")
+                    or message not in {"", "success", "ok"}
+                )
+                # Some valid sessions return an account identity from this
+                # endpoint without the usual success marker. Accept only a
+                # clean HTTP-200 identity response, and never override an
+                # explicit API error.
+                compatibility_fallback = (
+                    endpoint == "/passport/web/user/info/"
+                    and not explicit_failure
+                )
+                if not compatibility_fallback:
+                    continue
             user_id = str(data.get("user_id_str") or data.get("user_id") or "")
             username = str(data.get("username") or "").strip().lstrip("@")
             if not user_id and not username:

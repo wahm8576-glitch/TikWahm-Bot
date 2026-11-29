@@ -80,6 +80,18 @@ class PrivateActionParsingTests(unittest.TestCase):
         self.assertNotIn("unrelated", parsed["cookies"])
         self.assertEqual(parsed["count"], 3)
 
+    def test_additional_tiktok_auth_cookies_are_kept_and_unknown_names_filtered(self):
+        parsed = parse_auth_input(
+            "Cookie: sessionid=session-value-123456; sid_guard=guard-value; "
+            "uid_tt=uid-value; passport_csrf_token=csrf-value; "
+            "analytics_cookie=not-forwarded"
+        )
+        self.assertEqual(
+            set(parsed["cookies"]),
+            {"sessionid", "sid_guard", "uid_tt", "passport_csrf_token", "sessionid_ss"},
+        )
+        self.assertNotIn("analytics_cookie", parsed["cookies"])
+
     def test_nested_json_cookie_export_is_filtered(self):
         parsed = parse_auth_input(
             '{"cookies":[{"name":"session_key","value":"abcde12345678901"},'
@@ -173,6 +185,34 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertEqual(info["username"], "sample_user")
         self.assertNotIn("email", info)
         self.assertNotIn("phone", info)
+
+    def test_user_info_fallback_accepts_identity_without_success_marker(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {"data": {"user_id": "12345", "username": "sample_user", "email": "private@example.invalid"}}
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            info = manager.get_account_info()
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["uid"], "12345")
+        self.assertEqual(info["username"], "sample_user")
+        self.assertNotIn("email", info)
+        self.assertNotIn("phone", info)
+        self.assertTrue(fake_http.get_calls[0][0].endswith("/passport/web/account/info/"))
+        self.assertTrue(fake_http.get_calls[1][0].endswith("/passport/web/user/info/"))
+
+    def test_user_info_fallback_rejects_explicit_api_failure(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {"status_code": 7, "message": "error", "data": {"user_id": "12345"}}
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            info = manager.get_account_info()
+        self.assertFalse(info["valid"])
 
     def test_close_clears_cookie_jar_and_csrf_header(self):
         fake_http = FakeHttpSession()
