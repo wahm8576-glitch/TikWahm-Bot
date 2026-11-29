@@ -817,6 +817,46 @@ class PrivateSection:
         except Exception:
             return False
 
+    @staticmethod
+    def _deletion_failure_message(reason, en):
+        reason = str(reason or "request_failed")
+        api_code = reason.removeprefix("api_code_")
+        if reason.startswith("api_code_") and api_code.isascii() and api_code.isdecimal() and len(api_code) <= 8:
+            return (
+                f"TikTok returned API code {api_code}; removal was not confirmed. Check the repost in TikTok before retrying."
+                if en else f"أعاد TikTok رمز API `{api_code}` ولم يؤكد الإزالة. تحقق من إعادة النشر في TikTok قبل تكرار المحاولة."
+            )
+        http_code = reason.removeprefix("http_")
+        if reason.startswith("http_") and http_code.isascii() and http_code.isdecimal():
+            if http_code == "429":
+                return (
+                    "TikTok rate-limited the request (HTTP 429); wait and check the repost before retrying."
+                    if en else "حدّد TikTok الطلب (HTTP 429)؛ انتظر قليلًا وتحقق من إعادة النشر قبل المحاولة مجددًا."
+                )
+            return (
+                f"TikTok returned HTTP {http_code}; removal was not confirmed. Check the repost before retrying."
+                if en else f"أعاد TikTok حالة HTTP {http_code} ولم يؤكد الإزالة. تحقق من إعادة النشر قبل تكرار المحاولة."
+            )
+        if reason == "timeout":
+            return (
+                "The TikTok request timed out; removal is unconfirmed. Check the repost before retrying."
+                if en else "انتهت مهلة طلب TikTok؛ لم يتأكد الحذف. تحقق من إعادة النشر قبل تكرار المحاولة."
+            )
+        if reason == "network_error":
+            return (
+                "A network error prevented confirmation; check the repost before retrying."
+                if en else "منع خطأ في الشبكة تأكيد العملية؛ تحقق من إعادة النشر قبل تكرار المحاولة."
+            )
+        if reason == "invalid_response":
+            return (
+                "TikTok returned an unreadable response; removal is unconfirmed. Check before retrying."
+                if en else "تعذرت قراءة استجابة TikTok؛ لم يتأكد الحذف. تحقق من النتيجة قبل تكرار المحاولة."
+            )
+        return (
+            "TikTok did not confirm the removal. Check the repost in TikTok before retrying."
+            if en else "لم يؤكد TikTok نجاح الإزالة. تحقق من إعادة النشر في TikTok قبل تكرار المحاولة."
+        )
+
     async def _run_cleanup(self, user_id, chat_id, mode, target_count, stop_event, direct_ids=None):
         session = self.user_sessions.get(user_id)
         if not session:
@@ -829,6 +869,7 @@ class PrivateSection:
         status = None
         deleted = 0
         failed = 0
+        failure_reason = ""
         no_list = False
         try:
             status = await self.bot.send_message(
@@ -859,13 +900,15 @@ class PrivateSection:
                         if stop_event.is_set() or deleted >= target_count:
                             break
                         seen.add(video_id)
-                        succeeded, _reason = await asyncio.to_thread(
+                        succeeded, reason = await asyncio.to_thread(
                             manager.remove_video, video_id, mode
                         )
                         if succeeded:
                             deleted += 1
                         else:
                             failed += 1
+                            if not failure_reason:
+                                failure_reason = reason
                         if deleted and (deleted % 3 == 0 or deleted >= target_count):
                             await self._edit_progress(
                                 status,
@@ -888,13 +931,15 @@ class PrivateSection:
                 for video_id in direct_ids:
                     if stop_event.is_set() or deleted >= target_count:
                         break
-                    succeeded, _reason = await asyncio.to_thread(
+                    succeeded, reason = await asyncio.to_thread(
                         manager.remove_video, video_id, mode
                     )
                     if succeeded:
                         deleted += 1
                     else:
                         failed += 1
+                        if not failure_reason:
+                            failure_reason = reason
                     if deleted < target_count and not stop_event.is_set():
                         await asyncio.sleep(0.7)
 
@@ -913,6 +958,8 @@ class PrivateSection:
                     f"Finished. Removed {deleted}; failed {failed}."
                     if en else f"انتهت العملية. المحذوف: {deleted}؛ تعذر: {failed}."
                 )
+            if failed:
+                summary += "\n" + self._deletion_failure_message(failure_reason, en)
             if status:
                 markup = self._menu_keyboard(user_id, "en" if en else "ar") if user_id in self.user_sessions else None
                 await self._edit_progress(status, chat_id, summary, markup)

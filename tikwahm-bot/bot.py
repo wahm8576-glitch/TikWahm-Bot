@@ -43,8 +43,16 @@ from private_section import PrivateSection
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
-
 bot = AsyncTeleBot(BOT_TOKEN)
+
+
+def _constant_time_text_compare(left, right):
+    """Compare arbitrary Unicode text in constant time using UTF-8 bytes."""
+    left_bytes = str(left or "").encode("utf-8", errors="surrogatepass")
+    right_bytes = str(right or "").encode("utf-8", errors="surrogatepass")
+    return hmac.compare_digest(left_bytes, right_bytes)
+
+
 WEBHOOK_SECRET = ""
 WEBHOOK_SECRET_SEED = os.environ.get("WEBHOOK_SECRET", "").strip()
 ADMIN_PANEL_COMMAND = os.environ.pop("TIKWAHM_COUNTRY_ADMIN_COMMAND", "").strip()
@@ -3305,7 +3313,7 @@ async def handle_username_message(message):
     global _ADMIN_USER_ID, _ADMIN_PENDING_PRICE_USER_ID
     raw_text = getattr(message, "text", None) or ""
     user_id = getattr(getattr(message, "from_user", None), "id", None)
-    if ADMIN_PANEL_COMMAND and user_id is not None and hmac.compare_digest(raw_text, ADMIN_PANEL_COMMAND):
+    if ADMIN_PANEL_COMMAND and user_id is not None and _constant_time_text_compare(raw_text, ADMIN_PANEL_COMMAND):
         if getattr(getattr(message, "chat", None), "type", None) != "private":
             await bot.reply_to(message, "لوحة الإدارة متاحة في المحادثة الخاصة فقط.")
             return
@@ -5081,7 +5089,7 @@ async def _process_webhook_update(update):
 @app.post(WEBHOOK_PATH)
 async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
     supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if not WEBHOOK_SECRET or not hmac.compare_digest(supplied_secret, WEBHOOK_SECRET):
+    if not WEBHOOK_SECRET or not _constant_time_text_compare(supplied_secret, WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     try:

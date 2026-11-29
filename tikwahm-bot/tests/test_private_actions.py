@@ -203,6 +203,26 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
             success, _reason = manager.remove_video("1234567890123456789", "likes")
         self.assertFalse(success)
 
+    def test_repost_rejection_returns_only_a_safe_numeric_api_code(self):
+        fake_http = FakeHttpSession(
+            FakeResponse({"status_code": 12345, "status_msg": "synthetic 非ASCII rejection"})
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            success, reason = manager.remove_video("1234567890123456789", "reposts")
+        self.assertFalse(success)
+        self.assertEqual(reason, "api_code_12345")
+        self.assertNotIn("非ASCII", reason)
+        self.assertIn("/api/repost/delete/", fake_http.post_calls[0][0])
+
+    def test_non_success_http_status_is_reported_without_body(self):
+        fake_http = FakeHttpSession(FakeResponse({}, status_code=403))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            success, reason = manager.remove_video("1234567890123456789", "reposts")
+        self.assertFalse(success)
+        self.assertEqual(reason, "http_403")
+
 
 class PrivateSectionTests(unittest.TestCase):
     def setUp(self):
@@ -452,6 +472,40 @@ class PrivateSectionTests(unittest.TestCase):
         self.assertTrue(self.fake_bot.edit_message_text.await_count >= 1)
         self.section.user_sessions[self.user.id]["manager"].close()
 
+    def test_failed_mocked_repost_shows_safe_reason_in_summary(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "synthetic-sec-id"
+        manager.fetch_videos.return_value = {
+            "ids": ["1234567890123456789"],
+            "cursor": 0,
+            "has_more": False,
+        }
+        manager.remove_video.return_value = (False, "api_code_12345")
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345", "username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+        self.section.confirmations["synthetic-confirm-token"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "reposts",
+            "count": 1,
+            "expires_at": self.section._now() + 60,
+        }
+
+        async def run_flow():
+            await self.section.callback(self.call("private:confirm:synthetic-confirm-token"))
+            await self.section.active_tasks[self.user.id]
+
+        self.run_async(run_flow())
+        manager.remove_video.assert_called_once_with("1234567890123456789", "reposts")
+        summary = self.fake_bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("API `12345`", summary)
+        self.assertIn("تحقق من إعادة النشر", summary)
+        self.assertNotIn("status_msg", summary)
+        self.section.user_sessions[self.user.id]["manager"].close()
+
     def test_logout_clears_memory_session_and_closes_manager(self):
         manager = MagicMock()
         self.section.user_sessions[self.user.id] = {
@@ -488,6 +542,23 @@ class MainBotIntegrationTests(unittest.TestCase):
         with patch.object(bot.PRIVATE_SECTION, "handle_document", new_callable=AsyncMock) as handle:
             asyncio.run(bot.handle_private_section_document(message))
         handle.assert_awaited_once_with(message)
+
+    def test_admin_command_comparison_handles_arabic_message_text(self):
+        message = SimpleNamespace(
+            text="رسالة عربية",
+            from_user=SimpleNamespace(id=987654321, language_code="ar"),
+            chat=SimpleNamespace(id=987654321, type="private"),
+            message_id=1,
+        )
+        with patch.object(bot, "ADMIN_PANEL_COMMAND", "synthetic-admin-command"), patch.object(
+            bot.PRIVATE_SECTION, "handle_message", new_callable=AsyncMock, return_value=True
+        ) as handle:
+            asyncio.run(bot.handle_username_message(message))
+        handle.assert_awaited_once_with(message, "رسالة عربية")
+
+    def test_constant_time_text_compare_accepts_unicode(self):
+        self.assertTrue(bot._constant_time_text_compare("نص تجريبي", "نص تجريبي"))
+        self.assertFalse(bot._constant_time_text_compare("نص تجريبي", "command"))
 
     def test_docker_image_copies_private_modules(self):
         dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"

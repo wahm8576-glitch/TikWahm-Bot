@@ -377,17 +377,35 @@ class TikTokManager:
                 data=payload,
                 timeout=10,
             )
-            result = self._response_json(response)
+        except requests.Timeout:
+            return False, "timeout"
+        except requests.RequestException:
+            return False, "network_error"
         except Exception:
-            result = None
-        if not result:
             return False, "request_failed"
+
+        try:
+            http_status = int(getattr(response, "status_code", 0))
+        except (TypeError, ValueError):
+            return False, "request_failed"
+        if not 100 <= http_status <= 599:
+            return False, "request_failed"
+        if http_status != 200:
+            return False, f"http_{http_status}"
+
+        result = self._response_json(response)
+        if not result:
+            return False, "invalid_response"
         code = result.get("status_code")
         message = str(result.get("message") or result.get("status_msg") or "").lower()
         has_success_signal = (
             ("status_code" in result and code in (0, "0"))
             or message in {"success", "ok"}
         )
-        if has_success_signal and code in (0, "0", None) and message in {"", "success", "ok"}:
+        if has_success_signal and code in (0, "0", None) and message in ("", "success", "ok"):
             return True, ""
+        if code not in (0, "0", None):
+            code_text = str(code)
+            if code_text.isascii() and code_text.isdecimal() and len(code_text) <= 8:
+                return False, f"api_code_{code_text}"
         return False, "rejected"
