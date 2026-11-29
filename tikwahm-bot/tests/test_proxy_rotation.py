@@ -41,52 +41,47 @@ class ProxyRotationTests(unittest.TestCase):
     def arun(awaitable):
         return asyncio.run(awaitable)
 
-    def test_connection_timeout_and_fintok_rejection_rotate_in_order(self):
+    def test_rejections_rotate_through_sites_and_proxies_in_order(self):
         seen = []
 
-        async def fake_fetch(username, proxy, progress=None):
-            seen.append(proxy["host"])
-            if len(seen) == 1:
-                raise bot._ProxyConnectionBroken("connection refused")
-            if len(seen) == 2:
-                raise bot._FinTokAttemptTimedOut("source timeout")
-            if len(seen) == 3:
+        async def fake_fetch(username, proxy, progress=None, origin=bot.FINTOK_URL):
+            seen.append((proxy["host"], origin))
+            if len(seen) < 3:
                 raise bot._FinTokRequestRejected("HTTP 403")
             return {"ok": username}
 
         with patch.object(bot, "_fetch_once_through_proxy", fake_fetch):
             result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
-        self.assertEqual(seen, [f"proxy-{i}" for i in range(4)])
+        self.assertEqual(
+            seen,
+            [(f"proxy-{i}", origin) for i, origin in enumerate(bot.SOCIAL_SITE_ORIGINS)],
+        )
         self.assertEqual(result, {"ok": "public_test_account"})
-        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 4)
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 3)
 
-    def test_all_proxies_are_tried_then_index_wraps_to_first(self):
+    def test_all_sites_are_tried_and_proxy_rotation_continues_across_searches(self):
         seen = []
 
-        async def fail_every_proxy(username, proxy, progress=None):
-            seen.append(proxy["host"])
+        async def fail_every_source(username, proxy, progress=None, origin=bot.FINTOK_URL):
+            seen.append((proxy["host"], origin))
             raise bot._ProxyConnectionBroken("connection failed")
 
-        with patch.object(bot, "_fetch_once_through_proxy", fail_every_proxy):
-            result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
-        self.assertEqual(seen, [f"proxy-{i}" for i in range(10)])
-        self.assertIn("جميع البروكسيات", result)
-        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
-
-        next_search = []
-
-        async def succeed(username, proxy, progress=None):
-            next_search.append(proxy["host"])
-            return "ok"
-
-        with patch.object(bot, "_fetch_once_through_proxy", succeed):
-            self.assertEqual(self.arun(bot.fetch_data_from_fintok("another")), "ok")
-        self.assertEqual(next_search, ["proxy-0"])
+        with patch.object(bot, "_fetch_once_through_proxy", fail_every_source):
+            for _ in range(4):
+                result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
+                self.assertIn("مواقع FinTok الثلاثة", result)
+        expected_pairs = [
+            (f"proxy-{proxy_index % 10}", origin)
+            for proxy_index in range(12)
+            for origin in [bot.SOCIAL_SITE_ORIGINS[proxy_index % 3]]
+        ]
+        self.assertEqual(seen, expected_pairs)
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 2)
 
     def test_success_advances_the_starting_proxy_for_next_search(self):
         seen = []
 
-        async def succeed(username, proxy, progress=None):
+        async def succeed(username, proxy, progress=None, origin=bot.FINTOK_URL):
             seen.append(proxy["host"])
             return "ok"
 
@@ -94,6 +89,26 @@ class ProxyRotationTests(unittest.TestCase):
             self.assertEqual(self.arun(bot.fetch_data_from_fintok("first")), "ok")
             self.assertEqual(self.arun(bot.fetch_data_from_fintok("second")), "ok")
         self.assertEqual(seen, ["proxy-0", "proxy-1"])
+
+    def test_no_profile_from_one_site_falls_through_to_the_next_site(self):
+        seen = []
+
+        async def no_data_then_success(username, proxy, progress=None, origin=bot.FINTOK_URL):
+            seen.append((proxy["host"], origin))
+            if origin == bot.SOCIAL_SITE_ORIGINS[0]:
+                raise bot._FinTokNoData("not found")
+            return {"ok": username}
+
+        with patch.object(bot, "_fetch_once_through_proxy", no_data_then_success):
+            result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
+        self.assertEqual(result, {"ok": "public_test_account"})
+        self.assertEqual(
+            seen,
+            [
+                ("proxy-0", bot.SOCIAL_SITE_ORIGINS[0]),
+                ("proxy-1", bot.SOCIAL_SITE_ORIGINS[1]),
+            ],
+        )
 
 
 class FinTokRequestTests(unittest.TestCase):
@@ -148,6 +163,16 @@ class FinTokRequestTests(unittest.TestCase):
         self.assertEqual(opener.timeout, bot.SOURCE_TIMEOUT_SECONDS)
         self.assertEqual(result["status"], "ok")
 
+    def test_request_uses_the_selected_fallback_site_origin(self):
+        origin = bot.SOCIAL_SITE_ORIGINS[0]
+        opener = self.FakeOpener({"status": "ok"})
+        with patch.object(bot.urllib.request, "build_opener", return_value=opener):
+            bot._request_fintok_payload(
+                "/", {"username": "iwahm"}, ("iwahm",), self.proxy, origin=origin
+            )
+        self.assertEqual(opener.request.get_header("Origin"), origin)
+        self.assertEqual(opener.request.get_header("Referer"), origin + "/")
+
     def test_http_throttle_is_retryable_for_proxy_rotation(self):
         class ThrottledOpener:
             def open(self, request, timeout):
@@ -197,8 +222,8 @@ class FinTokRequestTests(unittest.TestCase):
         }
         seen = []
 
-        def fake_request(path, params, signature_parts, proxy):
-            seen.append((path, params, signature_parts, proxy["host"]))
+        def fake_request(path, params, signature_parts, proxy, origin):
+            seen.append((path, params, signature_parts, proxy["host"], origin))
             return payloads[path]
 
         with patch.object(bot, "_request_fintok_payload", side_effect=fake_request):
@@ -206,6 +231,7 @@ class FinTokRequestTests(unittest.TestCase):
 
         self.assertEqual({row[0] for row in seen}, {"/", "/security", "/active", "/registered"})
         self.assertTrue(all(row[3] == self.proxy["host"] for row in seen))
+        self.assertTrue(all(row[4] == bot.FINTOK_URL for row in seen))
         self.assertIn("المتابعون | 8.83K", result["text"])
         self.assertIn("الإعجابات | 1.95K", result["text"])
         self.assertIn("نوع الحساب | عام (Public Account)", result["text"])

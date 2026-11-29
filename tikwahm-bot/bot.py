@@ -57,13 +57,13 @@ WEBHOOK_SECRET = ""
 WEBHOOK_SECRET_SEED = os.environ.get("WEBHOOK_SECRET", "").strip()
 ADMIN_PANEL_COMMAND = os.environ.pop("TIKWAHM_COUNTRY_ADMIN_COMMAND", "").strip()
 WEBHOOK_PATH = "/telegram/webhook"
-FINTOK_URL = "https://fintok.neocities.org/"
 FINTOK_API_URL = "https://tiktokinfov10.itfreeforever.workers.dev"
 SOCIAL_SITE_ORIGINS = (
     "https://fintok.pages.dev",
     "https://tiktokinfo.indevs.in",
     "https://fintok.neocities.org",
 )
+FINTOK_URL = SOCIAL_SITE_ORIGINS[-1]
 BRIDGLY_FOLLOWERS_URL = "https://api.bridgly.app/tiktok/get-user-followers"
 BRIDGLY_FOLLOWING_URL = "https://api.bridgly.app/tiktok/get-user-following"
 BRIDGLY_API_KEY = os.environ.get("BRIDGLY_API_KEY", "").strip()
@@ -917,7 +917,7 @@ _PROVIDER_DENIAL_MARKERS = (
     "robot check",
 )
 _PROVIDER_RESTRICTION_MESSAGE = (
-    "رفض مصدر FinTok الطلب أو عرض تحققًا أمنيًا عبر البروكسيات المتاحة. "
+    "تعذّر جلب البيانات من مواقع FinTok الثلاثة عبر البروكسيات المتاحة. "
     "جرّب البحث مرة أخرى لاحقًا."
 )
 
@@ -938,6 +938,10 @@ class _FinTokAttemptTimedOut(_RetryableFinTokError):
     """Raised when a direct Tikip API request times out."""
 
 
+class _FinTokNoData(Exception):
+    """A source answered successfully but did not return a public profile."""
+
+
 async def _get_next_proxy():
     """سحب البروكسي الحالي وتقديم المؤشر للبروكسي التالي تلقائياً لكل محاولة."""
     global _ACTIVE_PROXY_INDEX
@@ -955,8 +959,10 @@ def _fintok_signature(timestamp, *parts):
     return hashlib.sha256(signature_input.encode("utf-8")).hexdigest()
 
 
-def _request_fintok_payload(path, params, signature_parts, proxy):
-    """Use FinTok's own public client protocol through the selected proxy only."""
+def _request_fintok_payload(path, params, signature_parts, proxy, origin=FINTOK_URL):
+    """Call FinTok's public API using the selected site origin and proxy."""
+    if origin not in SOCIAL_SITE_ORIGINS:
+        raise ValueError("Unknown FinTok site origin")
     proxy_url = (
         f"http://{quote(proxy['username'], safe='')}:{quote(proxy['password'], safe='')}"
         f"@{proxy['host']}:{proxy['port']}"
@@ -972,8 +978,8 @@ def _request_fintok_payload(path, params, signature_parts, proxy):
         headers={
             "Accept": "application/json",
             "Cache-Control": "no-cache",
-            "Origin": FINTOK_URL.rstrip("/"),
-            "Referer": FINTOK_URL,
+            "Origin": origin.rstrip("/"),
+            "Referer": origin.rstrip("/") + "/",
             "x-token": _fintok_signature(timestamp, *signature_parts),
             "User-Agent": "Mozilla/5.0 (compatible; TikWahm/1.0)",
         },
@@ -1014,11 +1020,13 @@ def _request_fintok_payload(path, params, signature_parts, proxy):
     return payload
 
 
-async def _fetch_once_through_proxy(username: str, proxy, progress=None):
-    """Fetch the four endpoint results as FinTok does, using the same proxy."""
+async def _fetch_once_through_proxy(username: str, proxy, progress=None, origin=FINTOK_URL):
+    """Fetch one site's four profile endpoints through the selected proxy."""
     _set_progress(progress, "البحث عن الحساب وجمع بياناته")
     async def request(path, params, parts):
-        return await asyncio.to_thread(_request_fintok_payload, path, params, parts, proxy)
+        return await asyncio.to_thread(
+            _request_fintok_payload, path, params, parts, proxy, origin
+        )
 
     # Fetch account details and the security section concurrently, like the site.
     profile_payload, security_payload = await asyncio.gather(
@@ -1030,7 +1038,7 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None):
         payload_text = json.dumps(profile_payload, ensure_ascii=False).casefold()
         if any(marker in payload_text for marker in _PROVIDER_DENIAL_MARKERS):
             raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
-        return message or "لم يعثر المصدر على بيانات عامة للحساب."
+        raise _FinTokNoData(message or "لم يعثر المصدر على بيانات عامة للحساب.")
     security_text = json.dumps(security_payload, ensure_ascii=False).casefold()
     if any(marker in security_text for marker in _PROVIDER_DENIAL_MARKERS):
         raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
@@ -1063,66 +1071,77 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None):
 
 
 async def fetch_data_from_fintok(username: str, progress=None):
-    """يتم تغيير البروكسي تلقائياً مع كل محاولة بحث جديدة، وعند فشل الاتصال يتم الانتقال للتالي فوراً."""
+    """Try the three supplied FinTok sites in order, rotating proxy after each failed site."""
     if not _PROXY_POOL:
         return (
             "لا يمكن إجراء البحث: ملف إعداد البروكسي غير متاح أو لا يحتوي إدخالات صالحة. "
             "لم يتم الاتصال مباشرة."
         )
 
-    total_proxies = len(_PROXY_POOL)
-    saw_timeout = False
-    saw_rejection = False
-    for _ in range(total_proxies):
+    failures = []
+    for source_index, origin in enumerate(SOCIAL_SITE_ORIGINS):
         proxy, proxy_index = await _get_next_proxy()
         if proxy is None:
             break
         attempt_started = time.monotonic()
         try:
             async with _SOURCE_SEMAPHORE:
-                result = await _fetch_once_through_proxy(username, proxy, progress)
+                result = await _fetch_once_through_proxy(
+                    username, proxy, progress, origin=origin
+                )
             print(
-                f"Proxy slot #{proxy_index + 1} completed FinTok JSON request in "
+                f"FinTok source #{source_index + 1} succeeded via proxy slot "
+                f"#{proxy_index + 1} in "
                 f"{time.monotonic() - attempt_started:.2f}s.",
                 flush=True,
             )
             return result
         except _ProxyConnectionBroken:
+            failures.append("connection")
             print(
-                f"Proxy slot #{proxy_index + 1} failed to connect after "
-                f"{time.monotonic() - attempt_started:.2f}s; rotating to next...",
+                f"FinTok source #{source_index + 1} failed to connect via proxy "
+                f"slot #{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
+                "rotating to next source and proxy...",
                 flush=True,
             )
-            continue
         except (_FinTokAttemptTimedOut, asyncio.TimeoutError, TimeoutError):
-            saw_timeout = True
+            failures.append("timeout")
             print(
-                f"Proxy slot #{proxy_index + 1} timed out after "
-                f"{time.monotonic() - attempt_started:.2f}s; rotating to next...",
+                f"FinTok source #{source_index + 1} timed out via proxy slot "
+                f"#{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
+                "rotating to next source and proxy...",
                 flush=True,
             )
-            continue
         except _FinTokRequestRejected:
-            saw_rejection = True
+            failures.append("rejected")
             print(
-                f"Proxy slot #{proxy_index + 1} was rejected by FinTok after "
-                f"{time.monotonic() - attempt_started:.2f}s; rotating to next...",
+                f"FinTok source #{source_index + 1} was rejected via proxy slot "
+                f"#{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
+                "rotating to next source and proxy...",
                 flush=True,
             )
-            continue
+        except _FinTokNoData:
+            failures.append("no_data")
+            print(
+                f"FinTok source #{source_index + 1} returned no profile via proxy "
+                f"slot #{proxy_index + 1}; rotating to next source and proxy.",
+                flush=True,
+            )
         except Exception as exc:
-            return (
-                "تعذر إكمال البحث بسبب مشكلة في مصدر FinTok أو البروكسي "
-                f"({type(exc).__name__}). حاول مرة أخرى لاحقًا."
+            failures.append(type(exc).__name__)
+            print(
+                f"FinTok source #{source_index + 1} failed via proxy slot "
+                f"#{proxy_index + 1} ({type(exc).__name__}); rotating to next source and proxy.",
+                flush=True,
             )
 
-    if saw_rejection:
+    if failures and all(reason == "no_data" for reason in failures):
+        return "لم تعثر المواقع الثلاثة على بيانات عامة للحساب. تحقق من اسم المستخدم وحاول مجددًا."
+    if "rejected" in failures:
         return _PROVIDER_RESTRICTION_MESSAGE
-    if saw_timeout:
-        return "انتهت مهلة البحث عبر البروكسيات المتاحة. حاول مرة أخرى لاحقًا."
-    return (
-        "تعذر الاتصال عبر جميع البروكسيات المتاحة في القائمة بسبب أعطال اتصال."
-    )
+    if "timeout" in failures:
+        return "انتهت مهلة البحث عبر مواقع FinTok الثلاثة والبروكسيات المتاحة. حاول مرة أخرى لاحقًا."
+    return "تعذر الاتصال بمواقع FinTok الثلاثة عبر البروكسيات المتاحة. حاول مرة أخرى لاحقًا."
 
 
 def _arabic_digits(value) -> str:
