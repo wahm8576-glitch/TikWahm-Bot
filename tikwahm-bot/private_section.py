@@ -19,6 +19,8 @@ SESSION_IDLE_TTL_SECONDS = 60 * 60
 MAX_SESSION_FILE_BYTES = 100_000
 MAX_DELETE_COUNT = 100
 MAX_DIRECT_VIDEO_IDS = 10
+FOLLOWING_PAGE_SIZE = 10
+MAX_UNFOLLOW_COUNT = 20
 
 
 class PrivateSection:
@@ -36,6 +38,7 @@ class PrivateSection:
         self.pending_counts = {}
         self.confirmations = {}
         self.direct_actions = {}
+        self.following_actions = {}
         self.active_tasks = {}
         self.stop_events = {}
         self.verifying_users = set()
@@ -119,6 +122,12 @@ class PrivateSection:
                     callback_data="private:reposts",
                 ),
             )
+            markup.add(
+                self.types.InlineKeyboardButton(
+                    "Unfollow selected accounts" if en else "إلغاء متابعة حسابات",
+                    callback_data="private:following",
+                )
+            )
             if user_id in self.active_tasks:
                 markup.add(
                     self.types.InlineKeyboardButton(
@@ -169,10 +178,10 @@ class PrivateSection:
         else:
             text = (
                 "Private account tools\nConnect your own TikTok session to review the account, "
-                "then choose a specific likes or reposts cleanup."
+                "remove selected likes or reposts, or choose accounts to unfollow."
                 if en
                 else "أدوات الحساب في القسم الخاص\nيمكنك ربط جلسة حساب TikTok الذي تملكه، "
-                "ثم اختيار تنظيف محدد للإعجابات أو إعادة النشر."
+                "ثم تحديد الإعجابات أو عمليات إعادة النشر، أو اختيار حسابات لإلغاء متابعتها."
             )
         await self.send_rich_menu(
             chat_id,
@@ -196,12 +205,14 @@ class PrivateSection:
         )
         return markup
 
-    def _confirmation_markup(self, token, language):
+    def _confirmation_markup(self, token, language, mode="delete"):
         en = language == "en"
         markup = self.types.InlineKeyboardMarkup(row_width=1)
         markup.add(
             self.types.InlineKeyboardButton(
-                "Confirm deletion" if en else "تأكيد الحذف",
+                ("Confirm unfollow" if en else "تأكيد إلغاء المتابعة")
+                if mode == "unfollow"
+                else ("Confirm deletion" if en else "تأكيد الحذف"),
                 callback_data=f"private:confirm:{token}",
             ),
             self.types.InlineKeyboardButton(
@@ -302,6 +313,10 @@ class PrivateSection:
             self._discard_user_actions(user_id)
             await self.bot.answer_callback_query(call.id)
             await self.send_menu(chat_id, user, language=language)
+            return
+
+        if data == "private:following" or data.startswith("private:following:"):
+            await self._handle_following_callback(call, user_id, chat_id, language)
             return
 
         if data == "private:likes" or data == "private:reposts":
@@ -415,6 +430,7 @@ class PrivateSection:
                     action["count"],
                     event,
                     direct_ids=action.get("direct_ids"),
+                    selected_users=action.get("selected_users"),
                 )
             )
             self.stop_events[user_id] = event
@@ -472,8 +488,294 @@ class PrivateSection:
             call.id, text="Unknown action." if en else "خيار غير معروف.", show_alert=True
         )
 
+    def _following_keyboard(self, token, action, en):
+        markup = self.types.InlineKeyboardMarkup(row_width=1)
+        start = action["page"] * FOLLOWING_PAGE_SIZE
+        visible = action["items"][start : start + FOLLOWING_PAGE_SIZE]
+        for offset, account in enumerate(visible, start=start):
+            selected = offset in action["selected"]
+            mark = "✓" if selected else "□"
+            name = str(account.get("name") or account.get("username") or "")[:36]
+            username = str(account.get("username") or "")[:32]
+            markup.add(
+                self.types.InlineKeyboardButton(
+                    f"{mark} {name} (@{username})",
+                    callback_data=f"private:following:toggle:{token}:{offset}",
+                )
+            )
+        nav = []
+        if action["page"] > 0:
+            nav.append(
+                self.types.InlineKeyboardButton(
+                    "Previous" if en else "السابق",
+                    callback_data=f"private:following:prev:{token}",
+                )
+            )
+        if start + FOLLOWING_PAGE_SIZE < len(action["items"]) or action.get("has_more"):
+            nav.append(
+                self.types.InlineKeyboardButton(
+                    "Next" if en else "التالي",
+                    callback_data=f"private:following:next:{token}",
+                )
+            )
+        if nav:
+            markup.add(*nav)
+        markup.add(
+            self.types.InlineKeyboardButton(
+                (
+                    f"Review selected ({len(action['selected'])})"
+                    if en else f"مراجعة المحدد ({len(action['selected'])})"
+                ),
+                callback_data=f"private:following:review:{token}",
+            ),
+            self.types.InlineKeyboardButton(
+                "Cancel" if en else "إلغاء",
+                callback_data="private:cancel",
+            ),
+        )
+        return markup
+
+    def _following_prompt_text(self, action, en):
+        page_number = action["page"] + 1
+        if en:
+            text = (
+                f"Choose accounts to unfollow (page {page_number}). Tap rows to select or deselect. "
+                f"Selected: {len(action['selected'])}/{MAX_UNFOLLOW_COUNT}. Nothing changes until you confirm."
+            )
+            if not action["items"]:
+                text = "TikTok returned no following accounts for this page. No changes were made."
+            elif not action.get("has_more") and (action["page"] + 1) * FOLLOWING_PAGE_SIZE >= len(action["items"]):
+                text += "\nEnd of the available list."
+        else:
+            text = (
+                f"اختر الحسابات التي تريد إلغاء متابعتها (الصفحة {page_number}). اضغط على الحساب لتحديده أو إلغاء تحديده. "
+                f"المحدد: {len(action['selected'])}/{MAX_UNFOLLOW_COUNT}. لن يتغير شيء قبل التأكيد."
+            )
+            if not action["items"]:
+                text = "لم يُرجع TikTok حسابات في قائمة المتابَعين لهذه الصفحة؛ لم يُغيّر شيء."
+            elif not action.get("has_more") and (action["page"] + 1) * FOLLOWING_PAGE_SIZE >= len(action["items"]):
+                text += "\nهذه نهاية القائمة المتاحة."
+        return text
+
+    async def _handle_following_callback(self, call, user_id, chat_id, language):
+        en = language == "en"
+        data = str(getattr(call, "data", "") or "")
+        if data == "private:following":
+            if user_id not in self.user_sessions:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text="Connect a TikTok session first." if en else "اربط جلسة TikTok أولًا.",
+                    show_alert=True,
+                )
+                return
+            if user_id in self.active_tasks:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text="An operation is already running." if en else "توجد عملية جارية بالفعل.",
+                    show_alert=True,
+                )
+                return
+            session = self._touch_session(user_id)
+            manager = session["manager"]
+            info = session.get("info", {})
+            await self.bot.answer_callback_query(call.id)
+            sec_uid = await asyncio.to_thread(
+                manager.get_sec_uid, info.get("uid", ""), info.get("username", "")
+            )
+            result = await asyncio.to_thread(
+                manager.fetch_following,
+                info.get("uid", ""),
+                sec_uid=sec_uid,
+                count=30,
+                cursor=0,
+            )
+            if result.get("error"):
+                error = result["error"]
+                if error.startswith("api_code_") and error.removeprefix("api_code_").isdecimal():
+                    message = (
+                        f"TikTok returned API code {error.removeprefix('api_code_')}; the following list could not be loaded."
+                        if en else f"أعاد TikTok رمز API `{error.removeprefix('api_code_')}`؛ تعذّر تحميل قائمة المتابَعين."
+                    )
+                elif error.startswith("http_") and error.removeprefix("http_").isdecimal():
+                    message = (
+                        f"TikTok returned HTTP {error.removeprefix('http_')}; the following list could not be loaded."
+                        if en else f"أعاد TikTok حالة HTTP {error.removeprefix('http_')}؛ تعذّر تحميل قائمة المتابَعين."
+                    )
+                else:
+                    message = (
+                        "Could not load the following list. No account changes were made."
+                        if en else "تعذّر تحميل قائمة المتابَعين؛ لم يُغيّر أي حساب."
+                    )
+                await self.bot.send_message(chat_id=chat_id, text=message)
+                return
+            token = self._short_token()
+            action = {
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "items": result.get("users", []),
+                "selected": set(),
+                "cursor": result.get("cursor", 0),
+                "has_more": result.get("has_more") is True,
+                "page": 0,
+                "expires_at": self._now() + PENDING_ACTION_TTL_SECONDS,
+            }
+            self.following_actions[token] = action
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=self._following_prompt_text(action, en),
+                reply_markup=self._following_keyboard(token, action, en),
+            )
+            return
+
+        parts = data.split(":")
+        if len(parts) < 4:
+            await self.bot.answer_callback_query(
+                call.id, text="Invalid action." if en else "خيار غير صالح.", show_alert=True
+            )
+            return
+        operation, token = parts[2], parts[3]
+        action = self.following_actions.get(token)
+        if (
+            not action
+            or action.get("user_id") != user_id
+            or action.get("chat_id") != chat_id
+            or action.get("expires_at", 0) <= self._now()
+        ):
+            self.following_actions.pop(token, None)
+            await self.bot.answer_callback_query(
+                call.id, text="This following list expired." if en else "انتهت صلاحية قائمة المتابَعين.", show_alert=True
+            )
+            return
+        if user_id in self.active_tasks:
+            await self.bot.answer_callback_query(
+                call.id,
+                text="An operation is already running." if en else "توجد عملية جارية بالفعل.",
+                show_alert=True,
+            )
+            return
+        if operation == "toggle" and len(parts) == 5:
+            try:
+                index = int(parts[4])
+            except ValueError:
+                index = -1
+            if index < 0 or index >= len(action["items"]):
+                await self.bot.answer_callback_query(
+                    call.id, text="Invalid account." if en else "حساب غير صالح.", show_alert=True
+                )
+                return
+            if index in action["selected"]:
+                action["selected"].remove(index)
+            elif len(action["selected"]) >= MAX_UNFOLLOW_COUNT:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text=f"Select up to {MAX_UNFOLLOW_COUNT} accounts at a time."
+                    if en else f"يمكن تحديد {MAX_UNFOLLOW_COUNT} حسابًا كحد أقصى في المرة.",
+                    show_alert=True,
+                )
+                return
+            else:
+                action["selected"].add(index)
+        elif operation == "next":
+            next_start = (action["page"] + 1) * FOLLOWING_PAGE_SIZE
+            if next_start >= len(action["items"]) and action.get("has_more"):
+                session = self.user_sessions.get(user_id)
+                if not session:
+                    await self.bot.answer_callback_query(
+                        call.id, text="The session is no longer available." if en else "لم تعد الجلسة متاحة.", show_alert=True
+                    )
+                    return
+                info = session.get("info", {})
+                manager = session["manager"]
+                sec_uid = await asyncio.to_thread(
+                    manager.get_sec_uid, info.get("uid", ""), info.get("username", "")
+                )
+                result = await asyncio.to_thread(
+                    manager.fetch_following,
+                    info.get("uid", ""),
+                    sec_uid=sec_uid,
+                    count=30,
+                    cursor=action["cursor"],
+                )
+                if result.get("error"):
+                    await self.bot.answer_callback_query(
+                        call.id,
+                        text="Could not load the next page." if en else "تعذّر تحميل الصفحة التالية.",
+                        show_alert=True,
+                    )
+                    return
+                existing = {
+                    account.get("sec_uid") or account.get("user_id") or account.get("username", "").casefold()
+                    for account in action["items"]
+                }
+                for account in result.get("users", []):
+                    key = account.get("sec_uid") or account.get("user_id") or account.get("username", "").casefold()
+                    if key and key not in existing:
+                        existing.add(key)
+                        action["items"].append(account)
+                old_cursor = action["cursor"]
+                action["cursor"] = result.get("cursor", old_cursor)
+                action["has_more"] = (
+                    result.get("has_more") is True and action["cursor"] != old_cursor
+                )
+                if next_start >= len(action["items"]):
+                    await self.bot.answer_callback_query(
+                        call.id,
+                        text="No more accounts were returned." if en else "لم يُرجع TikTok حسابات إضافية.",
+                        show_alert=True,
+                    )
+                    return
+            if next_start < len(action["items"]):
+                action["page"] += 1
+        elif operation == "prev":
+            action["page"] = max(0, action["page"] - 1)
+        elif operation == "review":
+            selected = [action["items"][index] for index in sorted(action["selected"])]
+            if not selected:
+                await self.bot.answer_callback_query(
+                    call.id, text="Select at least one account." if en else "حدّد حسابًا واحدًا على الأقل.", show_alert=True
+                )
+                return
+            confirm_token = self._short_token()
+            self.confirmations[confirm_token] = {
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "mode": "unfollow",
+                "count": len(selected),
+                "selected_users": selected,
+                "expires_at": self._now() + PENDING_ACTION_TTL_SECONDS,
+            }
+            self.following_actions.pop(token, None)
+            await self.bot.answer_callback_query(call.id)
+            names = ", ".join(f"@{account['username']}" for account in selected)
+            text = (
+                f"Confirm unfollowing these {len(selected)} selected account(s): {names}. "
+                "This changes your TikTok account. TikTok may reject the request; verify the relationship afterward."
+                if en else f"تأكيد إلغاء متابعة الحسابات المحددة ({len(selected)}): {names}. "
+                "سيؤدي ذلك إلى تغيير حساب TikTok. قد يرفض TikTok الطلب؛ تحقق من حالة المتابعة بعد التنفيذ."
+            )
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=self._confirmation_markup(confirm_token, language, mode="unfollow"),
+            )
+            return
+        else:
+            await self.bot.answer_callback_query(
+                call.id, text="Invalid action." if en else "خيار غير صالح.", show_alert=True
+            )
+            return
+
+        action["expires_at"] = self._now() + PENDING_ACTION_TTL_SECONDS
+        await self.bot.answer_callback_query(call.id)
+        await self.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=call.message.message_id,
+            text=self._following_prompt_text(action, en),
+            reply_markup=self._following_keyboard(token, action, en),
+        )
+
     def _discard_user_actions(self, user_id):
-        for mapping in (self.confirmations, self.direct_actions):
+        for mapping in (self.confirmations, self.direct_actions, self.following_actions):
             for token, action in list(mapping.items()):
                 if action.get("user_id") == user_id:
                     mapping.pop(token, None)
@@ -818,54 +1120,72 @@ class PrivateSection:
             return False
 
     @staticmethod
-    def _deletion_failure_message(reason, en):
+    def _deletion_failure_message(reason, en, mode="reposts"):
         reason = str(reason or "request_failed")
+        if mode == "unfollow":
+            target_en, target_ar = "unfollow", "إلغاء المتابعة"
+            check_en, check_ar = "the account's following status in TikTok", "حالة المتابعة في TikTok"
+        elif mode == "likes":
+            target_en, target_ar = "unlike", "إزالة الإعجاب"
+            check_en, check_ar = "the like in TikTok", "الإعجاب في TikTok"
+        else:
+            target_en, target_ar = "repost removal", "إزالة إعادة النشر"
+            check_en, check_ar = "the repost in TikTok", "إعادة النشر في TikTok"
         api_code = reason.removeprefix("api_code_")
         if reason.startswith("api_code_") and api_code.isascii() and api_code.isdecimal() and len(api_code) <= 8:
             return (
-                f"TikTok returned API code {api_code}; removal was not confirmed. Check the repost in TikTok before retrying."
-                if en else f"أعاد TikTok رمز API `{api_code}` ولم يؤكد الإزالة. تحقق من إعادة النشر في TikTok قبل تكرار المحاولة."
+                f"TikTok returned API code {api_code}; {target_en} was not confirmed. Check {check_en} before retrying."
+                if en else f"أعاد TikTok رمز API `{api_code}` ولم يؤكد {target_ar}. تحقق من {check_ar} قبل تكرار المحاولة."
             )
         http_code = reason.removeprefix("http_")
         if reason.startswith("http_") and http_code.isascii() and http_code.isdecimal():
             if http_code == "429":
                 return (
-                    "TikTok rate-limited the request (HTTP 429); wait and check the repost before retrying."
-                    if en else "حدّد TikTok الطلب (HTTP 429)؛ انتظر قليلًا وتحقق من إعادة النشر قبل المحاولة مجددًا."
+                    f"TikTok rate-limited the request (HTTP 429); wait and check {target_en} before retrying."
+                    if en else f"حدّد TikTok الطلب (HTTP 429)؛ انتظر وتحقق من {target_ar} قبل المحاولة مجددًا."
                 )
             return (
-                f"TikTok returned HTTP {http_code}; removal was not confirmed. Check the repost before retrying."
-                if en else f"أعاد TikTok حالة HTTP {http_code} ولم يؤكد الإزالة. تحقق من إعادة النشر قبل تكرار المحاولة."
+                f"TikTok returned HTTP {http_code}; {target_en} was not confirmed. Check TikTok before retrying."
+                if en else f"أعاد TikTok حالة HTTP {http_code} ولم يؤكد {target_ar}. تحقق من TikTok قبل تكرار المحاولة."
             )
         if reason == "timeout":
             return (
-                "The TikTok request timed out; removal is unconfirmed. Check the repost before retrying."
-                if en else "انتهت مهلة طلب TikTok؛ لم يتأكد الحذف. تحقق من إعادة النشر قبل تكرار المحاولة."
+                f"The TikTok request timed out; {target_en} is unconfirmed. Check TikTok before retrying."
+                if en else f"انتهت مهلة طلب TikTok؛ لم يتأكد {target_ar}. تحقق من TikTok قبل تكرار المحاولة."
             )
         if reason == "network_error":
             return (
-                "A network error prevented confirmation; check the repost before retrying."
-                if en else "منع خطأ في الشبكة تأكيد العملية؛ تحقق من إعادة النشر قبل تكرار المحاولة."
+                f"A network error prevented confirmation; check {target_en} before retrying."
+                if en else f"منع خطأ في الشبكة تأكيد {target_ar}؛ تحقق من TikTok قبل تكرار المحاولة."
             )
         if reason == "invalid_response":
             return (
-                "TikTok returned an unreadable response; removal is unconfirmed. Check before retrying."
-                if en else "تعذرت قراءة استجابة TikTok؛ لم يتأكد الحذف. تحقق من النتيجة قبل تكرار المحاولة."
+                f"TikTok returned an unreadable response; {target_en} is unconfirmed. Check before retrying."
+                if en else f"تعذرت قراءة استجابة TikTok؛ لم يتأكد {target_ar}. تحقق من النتيجة قبل تكرار المحاولة."
             )
         return (
-            "TikTok did not confirm the removal. Check the repost in TikTok before retrying."
-            if en else "لم يؤكد TikTok نجاح الإزالة. تحقق من إعادة النشر في TikTok قبل تكرار المحاولة."
+            f"TikTok did not confirm {target_en}. Check TikTok before retrying."
+            if en else f"لم يؤكد TikTok {target_ar}. تحقق من TikTok قبل تكرار المحاولة."
         )
 
-    async def _run_cleanup(self, user_id, chat_id, mode, target_count, stop_event, direct_ids=None):
+    async def _run_cleanup(
+        self, user_id, chat_id, mode, target_count, stop_event,
+        direct_ids=None, selected_users=None,
+    ):
         session = self.user_sessions.get(user_id)
         if not session:
             return
         manager = session["manager"]
         info = session["info"]
         en = self.user_languages.get(user_id, "ar") == "en"
-        label = "likes" if mode == "likes" else "reposts"
-        title = ("likes" if mode == "likes" else "reposts") if en else ("الإعجابات" if mode == "likes" else "إعادة النشر")
+        is_unfollow = mode == "unfollow"
+        label = "accounts" if is_unfollow else ("likes" if mode == "likes" else "reposts")
+        title = (
+            "accounts" if en else "حسابات"
+        ) if is_unfollow else (
+            ("likes" if mode == "likes" else "reposts")
+            if en else ("الإعجابات" if mode == "likes" else "إعادة النشر")
+        )
         status = None
         deleted = 0
         failed = 0
@@ -874,10 +1194,39 @@ class PrivateSection:
         try:
             status = await self.bot.send_message(
                 chat_id=chat_id,
-                text=(f"Removing up to {target_count} {label}…" if en else f"جارٍ حذف ما يصل إلى {target_count} من {title}…"),
+                text=(
+                    f"Unfollowing {target_count} selected account(s)…"
+                    if en and is_unfollow
+                    else f"جارٍ إلغاء متابعة {target_count} حسابًا محددًا…"
+                    if is_unfollow
+                    else f"Removing up to {target_count} {label}…"
+                    if en
+                    else f"جارٍ حذف ما يصل إلى {target_count} من {title}…"
+                ),
                 reply_markup=self._stop_keyboard(en),
             )
-            if direct_ids is None:
+            if is_unfollow:
+                for account in selected_users or []:
+                    if stop_event.is_set():
+                        break
+                    succeeded, reason = await asyncio.to_thread(manager.unfollow_user, account)
+                    if succeeded:
+                        deleted += 1
+                    else:
+                        failed += 1
+                        if not failure_reason:
+                            failure_reason = reason
+                    if deleted and (deleted % 3 == 0 or deleted >= target_count):
+                        await self._edit_progress(
+                            status,
+                            chat_id,
+                            f"TikTok accepted {deleted}/{target_count} unfollow request(s)."
+                            if en else f"أعاد TikTok نجاح طلب إلغاء متابعة {deleted} من {target_count} حسابًا.",
+                            self._stop_keyboard(en) if not stop_event.is_set() else None,
+                        )
+                    if deleted < target_count and not stop_event.is_set():
+                        await asyncio.sleep(0.7)
+            elif direct_ids is None:
                 uid = info.get("uid", "")
                 username = info.get("username", "")
                 sec_uid = await asyncio.to_thread(manager.get_sec_uid, uid, username)
@@ -945,8 +1294,13 @@ class PrivateSection:
 
             if stop_event.is_set():
                 summary = (
-                    f"Stopped. Removed {deleted}; failed {failed}."
-                    if en else f"تم إيقاف العملية. المحذوف: {deleted}؛ تعذر: {failed}."
+                    f"Stopped. TikTok accepted {deleted} unfollow request(s); failed {failed}. Verify the relationship in TikTok."
+                    if en and is_unfollow
+                    else f"تم إيقاف العملية. أعاد TikTok نجاح {deleted} من طلبات إلغاء المتابعة؛ تعذر {failed}. تحقق من الحالة داخل TikTok."
+                    if is_unfollow
+                    else f"Stopped. Removed {deleted}; failed {failed}."
+                    if en
+                    else f"تم إيقاف العملية. المحذوف: {deleted}؛ تعذر: {failed}."
                 )
             elif no_list:
                 summary = (
@@ -955,11 +1309,16 @@ class PrivateSection:
                 )
             else:
                 summary = (
-                    f"Finished. Removed {deleted}; failed {failed}."
-                    if en else f"انتهت العملية. المحذوف: {deleted}؛ تعذر: {failed}."
+                    f"Finished. TikTok accepted {deleted} unfollow request(s); failed {failed}. Verify the relationship in TikTok."
+                    if en and is_unfollow
+                    else f"انتهت العملية. أعاد TikTok نجاح {deleted} من طلبات إلغاء المتابعة؛ تعذر {failed}. تحقق من الحالة داخل TikTok."
+                    if is_unfollow
+                    else f"Finished. Removed {deleted}; failed {failed}."
+                    if en
+                    else f"انتهت العملية. المحذوف: {deleted}؛ تعذر: {failed}."
                 )
             if failed:
-                summary += "\n" + self._deletion_failure_message(failure_reason, en)
+                summary += "\n" + self._deletion_failure_message(failure_reason, en, mode)
             if status:
                 markup = self._menu_keyboard(user_id, "en" if en else "ar") if user_id in self.user_sessions else None
                 await self._edit_progress(status, chat_id, summary, markup)

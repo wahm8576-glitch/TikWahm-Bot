@@ -5,6 +5,7 @@ process. This module never persists, prints, or returns raw cookie values.
 """
 
 import json
+import logging
 import re
 from urllib.parse import quote
 
@@ -14,6 +15,7 @@ import requests
 TIKTOK_BASE_URL = "https://www.tiktok.com"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_VIDEO_ID_LENGTH = 25
+LOGGER = logging.getLogger("tikwahm.private_actions")
 ALLOWED_COOKIE_NAMES = frozenset(
     {
         "sessionid",
@@ -194,6 +196,16 @@ class TikTokManager:
             return None
         return value if isinstance(value, dict) else None
 
+    @staticmethod
+    def _as_bool(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            return value.strip().casefold() in {"1", "true", "yes", "y"}
+        return False
+
     def get_account_info(self):
         """Verify the session and return only a display name and account handle."""
         if self._closed:
@@ -340,7 +352,9 @@ class TikTokManager:
                 return {
                     "ids": ids[: max(1, min(int(count), 30))],
                     "cursor": next_cursor,
-                    "has_more": bool(payload.get("hasMore", payload.get("has_more", False))),
+                    "has_more": self._as_bool(
+                        payload.get("hasMore", payload.get("has_more", False))
+                    ),
                     "error": "",
                 }
             message = payload.get("status_msg") or payload.get("message") or ""
@@ -371,6 +385,7 @@ class TikTokManager:
             params = {"aid": "1988", "item_id": video_id}
             payload = {"item_id": video_id, "aweme_id": video_id, "aid": "1988"}
         try:
+            LOGGER.info("tiktok_action stage=attempt action=%s", mode)
             response = self.session.post(
                 f"{TIKTOK_BASE_URL}{path}",
                 params=params,
@@ -378,10 +393,13 @@ class TikTokManager:
                 timeout=10,
             )
         except requests.Timeout:
+            LOGGER.warning("tiktok_action stage=transport_failure action=%s reason=timeout", mode)
             return False, "timeout"
         except requests.RequestException:
+            LOGGER.warning("tiktok_action stage=transport_failure action=%s reason=network_error", mode)
             return False, "network_error"
         except Exception:
+            LOGGER.warning("tiktok_action stage=transport_failure action=%s reason=request_failed", mode)
             return False, "request_failed"
 
         try:
@@ -390,6 +408,7 @@ class TikTokManager:
             return False, "request_failed"
         if not 100 <= http_status <= 599:
             return False, "request_failed"
+        LOGGER.info("tiktok_action stage=response action=%s http_status=%s", mode, http_status)
         if http_status != 200:
             return False, f"http_{http_status}"
 
@@ -403,9 +422,176 @@ class TikTokManager:
             or message in {"success", "ok"}
         )
         if has_success_signal and code in (0, "0", None) and message in ("", "success", "ok"):
+            LOGGER.info("tiktok_action stage=accepted action=%s", mode)
             return True, ""
         if code not in (0, "0", None):
             code_text = str(code)
             if code_text.isascii() and code_text.isdecimal() and len(code_text) <= 8:
+                LOGGER.warning("tiktok_action stage=rejected action=%s api_code=%s", mode, code_text)
                 return False, f"api_code_{code_text}"
+        LOGGER.warning("tiktok_action stage=rejected action=%s reason=rejected", mode)
+        return False, "rejected"
+
+    def fetch_following(self, uid, sec_uid="", count=30, cursor=0):
+        """Fetch one page from the authenticated account's own following list."""
+        if self._closed:
+            return {"users": [], "cursor": cursor, "has_more": False, "error": "unavailable"}
+        try:
+            page_size = max(1, min(int(count), 30))
+            current_cursor = max(0, int(cursor))
+        except (TypeError, ValueError):
+            return {"users": [], "cursor": cursor, "has_more": False, "error": "invalid_request"}
+        params = {
+            "aid": "1988",
+            "count": page_size,
+            "cursor": current_cursor,
+            "secUid": str(sec_uid or uid or ""),
+            "scene": "21",
+        }
+        try:
+            response = self.session.get(
+                f"{TIKTOK_BASE_URL}/api/user/list/",
+                params=params,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.Timeout:
+            LOGGER.warning("tiktok_action stage=list_failure action=following reason=timeout")
+            return {"users": [], "cursor": current_cursor, "has_more": False, "error": "timeout"}
+        except requests.RequestException:
+            LOGGER.warning("tiktok_action stage=list_failure action=following reason=network_error")
+            return {"users": [], "cursor": current_cursor, "has_more": False, "error": "network_error"}
+        except Exception:
+            LOGGER.warning("tiktok_action stage=list_failure action=following reason=request_failed")
+            return {"users": [], "cursor": current_cursor, "has_more": False, "error": "request_failed"}
+
+        http_status = getattr(response, "status_code", 0)
+        payload = self._response_json(response)
+        if not payload:
+            safe_status = int(http_status) if str(http_status).isdecimal() else 0
+            LOGGER.warning(
+                "tiktok_action stage=list_failure action=following http_status=%s reason=invalid_response",
+                safe_status,
+            )
+            return {
+                "users": [], "cursor": current_cursor, "has_more": False,
+                "error": f"http_{safe_status}" if safe_status and safe_status != 200 else "invalid_response",
+            }
+
+        code = payload.get("statusCode", payload.get("status_code", 0))
+        if code not in (0, "0", None):
+            code_text = str(code)
+            if code_text.isascii() and code_text.isdecimal() and len(code_text) <= 8:
+                LOGGER.warning(
+                    "tiktok_action stage=list_failure action=following api_code=%s", code_text
+                )
+                return {
+                    "users": [], "cursor": current_cursor, "has_more": False,
+                    "error": f"api_code_{code_text}",
+                }
+            return {"users": [], "cursor": current_cursor, "has_more": False, "error": "list_unavailable"}
+
+        raw_users = payload.get("userList") or payload.get("users") or []
+        if not isinstance(raw_users, list):
+            raw_users = []
+        users = []
+        seen = set()
+        for item in raw_users:
+            if not isinstance(item, dict):
+                continue
+            user = item.get("user") if isinstance(item.get("user"), dict) else item
+            user_id = str(user.get("id") or user.get("uid") or user.get("user_id") or "")
+            user_sec_uid = str(user.get("secUid") or user.get("sec_uid") or "")
+            username = str(
+                user.get("uniqueId") or user.get("unique_id") or user.get("username") or ""
+            ).strip().lstrip("@")
+            name = str(user.get("nickname") or user.get("name") or username).strip()
+            key = user_sec_uid or user_id or username.casefold()
+            if not key or key in seen or not username or not (user_id or user_sec_uid):
+                continue
+            seen.add(key)
+            users.append({
+                "user_id": user_id,
+                "sec_uid": user_sec_uid,
+                "username": username,
+                "name": name or username,
+            })
+        next_cursor = payload.get("minCursor", payload.get("cursor", current_cursor))
+        try:
+            next_cursor = int(next_cursor)
+        except (TypeError, ValueError):
+            next_cursor = current_cursor
+        has_more = self._as_bool(payload.get("hasMore", payload.get("has_more", False)))
+        if has_more and next_cursor == current_cursor:
+            LOGGER.warning("tiktok_action stage=list_failure action=following reason=cursor_stalled")
+            has_more = False
+        LOGGER.info(
+            "tiktok_action stage=list_response action=following count=%s has_more=%s",
+            len(users),
+            int(has_more),
+        )
+        return {"users": users[:page_size], "cursor": next_cursor, "has_more": has_more, "error": ""}
+
+    def unfollow_user(self, user):
+        """Request one selected unfollow; callers must obtain explicit user confirmation first."""
+        if self._closed or not isinstance(user, dict):
+            return False, "invalid_request"
+        user_id = str(user.get("user_id") or user.get("id") or user.get("uid") or "")
+        sec_uid = str(user.get("sec_uid") or user.get("secUid") or "")
+        if not user_id and not sec_uid:
+            return False, "invalid_request"
+        params = {"aid": "1988", "type": "0"}
+        payload = {"aid": "1988", "type": "0"}
+        if sec_uid:
+            params["sec_user_id"] = sec_uid
+            payload["sec_user_id"] = sec_uid
+        if user_id:
+            params["user_id"] = user_id
+            payload["user_id"] = user_id
+        try:
+            LOGGER.info("tiktok_action stage=attempt action=unfollow")
+            response = self.session.post(
+                f"{TIKTOK_BASE_URL}/api/commit/follow/user/",
+                params=params,
+                data=payload,
+                timeout=10,
+            )
+        except requests.Timeout:
+            LOGGER.warning("tiktok_action stage=transport_failure action=unfollow reason=timeout")
+            return False, "timeout"
+        except requests.RequestException:
+            LOGGER.warning("tiktok_action stage=transport_failure action=unfollow reason=network_error")
+            return False, "network_error"
+        except Exception:
+            LOGGER.warning("tiktok_action stage=transport_failure action=unfollow reason=request_failed")
+            return False, "request_failed"
+
+        try:
+            http_status = int(getattr(response, "status_code", 0))
+        except (TypeError, ValueError):
+            return False, "request_failed"
+        LOGGER.info("tiktok_action stage=response action=unfollow http_status=%s", http_status)
+        if http_status != 200:
+            return False, f"http_{http_status}"
+        result = self._response_json(response)
+        if not result:
+            return False, "invalid_response"
+        code = result.get("status_code", result.get("statusCode"))
+        message = str(result.get("message") or result.get("status_msg") or "").lower()
+        explicit_success = message in {"success", "ok"} or result.get("success") is True
+        explicit_rejection = bool(message) and message not in {"success", "ok"}
+        if code in (0, "0", None) and explicit_success and not explicit_rejection:
+            LOGGER.info("tiktok_action stage=accepted action=unfollow")
+            return True, ""
+        if code in (0, "0", None) and explicit_rejection:
+            LOGGER.warning("tiktok_action stage=rejected action=unfollow reason=rejected")
+            return False, "rejected"
+        if code in (0, "0", None) and not explicit_success:
+            LOGGER.warning("tiktok_action stage=rejected action=unfollow reason=unverified")
+            return False, "unverified"
+        if code not in (0, "0", None):
+            code_text = str(code)
+            if code_text.isascii() and code_text.isdecimal() and len(code_text) <= 8:
+                LOGGER.warning("tiktok_action stage=rejected action=unfollow api_code=%s", code_text)
+                return False, f"api_code_{code_text}"
+        LOGGER.warning("tiktok_action stage=rejected action=unfollow reason=rejected")
         return False, "rejected"

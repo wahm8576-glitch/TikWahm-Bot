@@ -223,6 +223,110 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertFalse(success)
         self.assertEqual(reason, "http_403")
 
+    def test_video_action_logs_only_request_stage_and_safe_api_code(self):
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 12345, "status_msg": "private"}))
+        session_value = "synthetic-session-secret-not-for-logs"
+        video_id = "1234567890123456789"
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": session_value})
+            with self.assertLogs("tikwahm.private_actions", level="INFO") as captured:
+                success, reason = manager.remove_video(video_id, "reposts")
+        self.assertFalse(success)
+        self.assertEqual(reason, "api_code_12345")
+        logs = "\n".join(captured.output)
+        self.assertIn("stage=attempt action=reposts", logs)
+        self.assertIn("stage=response action=reposts http_status=200", logs)
+        self.assertIn("stage=rejected action=reposts api_code=12345", logs)
+        self.assertNotIn(session_value, logs)
+        self.assertNotIn(video_id, logs)
+
+    def test_fetch_following_parses_only_minimal_account_fields(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "userList": [
+                        {
+                            "user": {
+                                "id": "987654321",
+                                "secUid": "synthetic-sec-uid",
+                                "uniqueId": "sample_followed",
+                                "nickname": "Sample Followed",
+                                "email": "must-not-be-returned@example.invalid",
+                            }
+                        }
+                    ],
+                    "minCursor": 30,
+                    "hasMore": True,
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            result = manager.fetch_following(
+                "12345", sec_uid="synthetic-own-sec-uid", count=30, cursor=0
+            )
+        self.assertEqual(result["users"], [{
+            "user_id": "987654321",
+            "sec_uid": "synthetic-sec-uid",
+            "username": "sample_followed",
+            "name": "Sample Followed",
+        }])
+        self.assertEqual(result["cursor"], 30)
+        self.assertTrue(result["has_more"])
+        self.assertNotIn("email", result["users"][0])
+        self.assertIn("/api/user/list/", fake_http.get_calls[0][0])
+        self.assertEqual(fake_http.get_calls[0][1]["params"]["scene"], "21")
+
+    def test_fetch_following_normalizes_string_flags_and_stops_on_stalled_cursor(self):
+        for payload, start_cursor in (
+            ({"status_code": 0, "userList": [], "minCursor": 30, "hasMore": "false"}, 0),
+            ({"status_code": 0, "userList": [], "minCursor": 7, "hasMore": True}, 7),
+        ):
+            fake_http = FakeHttpSession(FakeResponse(payload))
+            with patch("private_actions.requests.Session", return_value=fake_http):
+                manager = TikTokManager({"sessionid": "synthetic-session-value"})
+                result = manager.fetch_following("12345", count=30, cursor=start_cursor)
+            self.assertFalse(result["has_more"])
+            self.assertEqual(result["error"], "")
+            manager.close()
+
+    def test_unfollow_request_is_mocked_and_logs_no_session_or_target_values(self):
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "message": "success"}))
+        session_value = "synthetic-session-secret-that-must-not-be-logged"
+        target_uid = "987654321"
+        target_sec_uid = "synthetic-target-sec-uid"
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": session_value})
+            with self.assertLogs("tikwahm.private_actions", level="INFO") as captured:
+                success, reason = manager.unfollow_user(
+                    {"user_id": target_uid, "sec_uid": target_sec_uid}
+                )
+        self.assertTrue(success)
+        self.assertEqual(reason, "")
+        self.assertEqual(len(fake_http.post_calls), 1)
+        url, kwargs = fake_http.post_calls[0]
+        self.assertIn("/api/commit/follow/user/", url)
+        self.assertEqual(kwargs["params"]["type"], "0")
+        logs = "\n".join(captured.output)
+        for secret_or_identifier in (session_value, target_uid, target_sec_uid):
+            self.assertNotIn(secret_or_identifier, logs)
+        self.assertIn("stage=attempt action=unfollow", logs)
+        self.assertIn("stage=accepted action=unfollow", logs)
+
+    def test_unfollow_does_not_treat_rejection_or_missing_message_as_success(self):
+        for payload, expected_reason in (
+            ({"status_code": 0, "message": "blocked"}, "rejected"),
+            ({"status_code": 0}, "unverified"),
+        ):
+            fake_http = FakeHttpSession(FakeResponse(payload))
+            with patch("private_actions.requests.Session", return_value=fake_http):
+                manager = TikTokManager({"sessionid": "synthetic-session-value"})
+                success, reason = manager.unfollow_user({"user_id": "987654321"})
+            self.assertFalse(success)
+            self.assertEqual(reason, expected_reason)
+            manager.close()
+
 
 class PrivateSectionTests(unittest.TestCase):
     def setUp(self):
@@ -504,6 +608,93 @@ class PrivateSectionTests(unittest.TestCase):
         self.assertIn("API `12345`", summary)
         self.assertIn("تحقق من إعادة النشر", summary)
         self.assertNotIn("status_msg", summary)
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_following_selection_requires_explicit_confirmation_before_unfollow(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "synthetic-own-sec-uid"
+        selected_account = {
+            "user_id": "987654321",
+            "sec_uid": "synthetic-followed-sec-uid",
+            "username": "sample_followed",
+            "name": "Sample Followed",
+        }
+        manager.fetch_following.return_value = {
+            "users": [selected_account],
+            "cursor": 0,
+            "has_more": False,
+            "error": "",
+        }
+        manager.unfollow_user.return_value = (True, "")
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345", "username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+
+        async def run_flow():
+            await self.section.callback(self.call("private:following"))
+            self.assertEqual(manager.unfollow_user.call_count, 0)
+            list_markup = self.fake_bot.send_message.await_args.kwargs["reply_markup"]
+            toggle_data = next(
+                button.callback_data
+                for row in list_markup.keyboard for button in row
+                if button.callback_data.startswith("private:following:toggle:")
+            )
+            await self.section.callback(self.call(toggle_data))
+            self.assertEqual(manager.unfollow_user.call_count, 0)
+            token = toggle_data.split(":")[3]
+            await self.section.callback(self.call(f"private:following:review:{token}"))
+            self.assertEqual(manager.unfollow_user.call_count, 0)
+            confirmation = self.fake_bot.send_message.await_args_list[-1].kwargs
+            self.assertIn("@sample_followed", confirmation["text"])
+            confirm_button = next(
+                button
+                for row in confirmation["reply_markup"].keyboard for button in row
+                if button.callback_data.startswith("private:confirm:")
+            )
+            self.assertIn("تأكيد إلغاء المتابعة", confirm_button.text)
+            await self.section.callback(self.call(confirm_button.callback_data))
+            await self.section.active_tasks[self.user.id]
+
+        self.run_async(run_flow())
+        manager.unfollow_user.assert_called_once_with(selected_account)
+        summary = self.fake_bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("أعاد TikTok نجاح 1 من طلبات إلغاء المتابعة", summary)
+        self.assertIn("تحقق من الحالة داخل TikTok", summary)
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_following_next_stops_when_cursor_does_not_advance(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "synthetic-own-sec-uid"
+        manager.fetch_following.return_value = {
+            "users": [], "cursor": 0, "has_more": True, "error": ""
+        }
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345", "username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+        self.section.following_actions["stalled-token"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "items": [
+                {"user_id": str(index), "username": f"sample_{index}", "name": f"Sample {index}"}
+                for index in range(10)
+            ],
+            "selected": set(),
+            "cursor": 0,
+            "has_more": True,
+            "page": 0,
+            "expires_at": self.section._now() + 60,
+        }
+
+        self.run_async(self.section.callback(self.call("private:following:next:stalled-token")))
+
+        self.assertFalse(self.section.following_actions["stalled-token"]["has_more"])
+        self.assertEqual(self.section.following_actions["stalled-token"]["page"], 0)
+        manager.fetch_following.assert_called_once()
+        self.assertTrue(self.fake_bot.answer_callback_query.await_args.kwargs["show_alert"])
         self.section.user_sessions[self.user.id]["manager"].close()
 
     def test_logout_clears_memory_session_and_closes_manager(self):
