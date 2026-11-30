@@ -11,7 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import bot
 from private_actions import TikTokManager, extract_video_ids_from_text, parse_auth_input
-from private_section import PrivateSection, SESSION_IDLE_TTL_SECONDS
+from private_section import (
+    MAX_REPOST_CATALOG_ITEMS,
+    MAX_REPOST_CATALOG_PAGES,
+    PrivateSection,
+    SESSION_IDLE_TTL_SECONDS,
+)
 
 
 class FakeCookieJar:
@@ -58,6 +63,7 @@ class FakeBot:
         self.callback_predicates = []
         self.answer_callback_query = AsyncMock()
         self.send_message = AsyncMock(return_value=SimpleNamespace(message_id=900))
+        self.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=901))
         self.reply_to = AsyncMock()
         self.edit_message_text = AsyncMock()
         self.delete_message = AsyncMock()
@@ -184,7 +190,7 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
             ["1234567890123456789", "9876543210987654321"],
         )
 
-    def test_account_verification_never_returns_email_or_phone(self):
+    def test_account_verification_returns_email_phone_and_sec_uid_only_when_tiktok_provides_them(self):
         fake_http = FakeHttpSession(
             FakeResponse(
                 {
@@ -193,6 +199,7 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
                         "user_id_str": "12345",
                         "username": "sample_user",
                         "screen_name": "Sample",
+                        "secUid": "synthetic-sec-id",
                         "email": "private@example.invalid",
                         "mobile": "+10000000000",
                     },
@@ -204,8 +211,325 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
             info = manager.get_account_info()
         self.assertTrue(info["valid"])
         self.assertEqual(info["username"], "sample_user")
+        self.assertEqual(info["sec_uid"], "synthetic-sec-id")
+        self.assertEqual(info["email"], "private@example.invalid")
+        self.assertEqual(info["phone"], "+10000000000")
+
+    def test_account_verification_does_not_invent_missing_email_or_phone(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "message": "success",
+                    "data": {
+                        "user_id_str": "12345",
+                        "username": "sample_user",
+                        "screen_name": "Sample",
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            info = TikTokManager({"sessionid": "session-value-123456"}).get_account_info()
+        self.assertTrue(info["valid"])
         self.assertNotIn("email", info)
         self.assertNotIn("phone", info)
+
+    def test_nested_account_identity_and_sec_uid_are_supported(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "data": {
+                        "user": {
+                            "user_id_str": "12345",
+                            "username": "nested_user",
+                            "nickname": "Nested name",
+                            "secUid": "MS4wLjABAAAA-nested",
+                        }
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            info = TikTokManager({"sessionid": "session-value-123456"}).get_account_info()
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["uid"], "12345")
+        self.assertEqual(info["username"], "nested_user")
+        self.assertEqual(info["name"], "Nested name")
+        self.assertEqual(info["sec_uid"], "MS4wLjABAAAA-nested")
+
+    def test_account_display_fields_reject_controls_and_overlong_values(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "message": "success",
+                    "data": {
+                        "user_id_str": "12345",
+                        "username": "safe_user",
+                        "screen_name": "Unsafe\n" + ("x" * 300),
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            info = TikTokManager({"sessionid": "session-value-123456"}).get_account_info()
+        self.assertEqual(info["username"], "safe_user")
+        self.assertEqual(info["name"], "safe_user")
+        self.assertNotIn("\n", info["name"])
+
+    def test_optional_profile_stats_are_read_only_and_tiktok_sourced(self):
+        profile_json = (
+            '{"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":'
+            '{"user":{"secUid":"MS4wLjABAAAA-profile","nickname":"Profile name",'
+            '"signature":"Public bio","verified":true},'
+            '"stats":{"followerCount":123,"followingCount":45,'
+            '"heartCount":678,"videoCount":9}}}}}'
+        )
+        profile_html = (
+            '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + profile_json
+            + "</script>"
+        )
+        fake_http = FakeHttpSession()
+        fake_http.get = MagicMock(
+            side_effect=[
+                FakeResponse(
+                    {
+                        "message": "success",
+                        "data": {
+                            "user_id_str": "12345",
+                            "username": "sample_user",
+                            "screen_name": "Sample",
+                        },
+                    }
+                ),
+                FakeResponse({}, text=profile_html),
+            ]
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            info = TikTokManager({"sessionid": "session-value-123456"}).get_account_info()
+        self.assertEqual(info["sec_uid"], "MS4wLjABAAAA-profile")
+        self.assertEqual(info["bio"], "Public bio")
+        self.assertEqual(info["followers"], "123")
+        self.assertEqual(info["following"], "45")
+        self.assertEqual(info["likes"], "678")
+        self.assertEqual(info["videos"], "9")
+        self.assertIs(info["verified"], True)
+
+    def test_sec_uid_is_never_replaced_by_numeric_account_id(self):
+        fake_http = FakeHttpSession(FakeResponse({}, status_code=404))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            self.assertEqual(manager.get_sec_uid("12345", ""), "")
+            self.assertEqual(manager.get_sec_uid("12345", "sample_user"), "")
+
+    def test_sec_uid_is_read_from_tiktok_profile_json(self):
+        payload = (
+            '{"__DEFAULT_SCOPE__":{"webapp.user-detail":{"userInfo":'
+            '{"user":{"secUid":"MS4wLjABAAAA-synthetic"}}}}}'
+        )
+        html = (
+            '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + payload
+            + "</script>"
+        )
+        fake_http = FakeHttpSession(FakeResponse({}, text=html))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            self.assertEqual(
+                manager.get_sec_uid("12345", "sample_user"),
+                "MS4wLjABAAAA-synthetic",
+            )
+
+    def test_repost_list_parses_nested_aweme_list_and_safe_thumbnail(self):
+        video_id = "1234567890123456789"
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "data": {
+                        "aweme_list": [
+                            {
+                                "aweme_id": video_id,
+                                "desc": "Synthetic repost",
+                                "video": {
+                                    "cover": {
+                                        "url_list": [
+                                            "https://p16-sign.tiktokcdn-us.com/tos/cover.jpg"
+                                        ]
+                                    }
+                                },
+                            }
+                        ],
+                        "cursor": 30,
+                        "has_more": 1,
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            result = manager.fetch_videos(
+                "12345", "reposts", count=30, cursor=0, sec_uid="MS4wLjABAAAA-synthetic"
+            )
+        self.assertEqual(result["ids"], [video_id])
+        self.assertEqual(result["videos"][0]["description"], "Synthetic repost")
+        self.assertEqual(
+            result["videos"][0]["cover_url"],
+            "https://p16-sign.tiktokcdn-us.com/tos/cover.jpg",
+        )
+        self.assertEqual(result["cursor"], 30)
+        self.assertTrue(result["has_more"])
+        request_params = fake_http.get_calls[0][1]["params"]
+        self.assertEqual(request_params["secUid"], "MS4wLjABAAAA-synthetic")
+
+    def test_repost_list_accepts_other_documented_container_shapes_and_empty_lists(self):
+        for key in ("itemList", "item_list", "items"):
+            with self.subTest(key=key):
+                fake_http = FakeHttpSession(
+                    FakeResponse(
+                        {"status_code": 0, "data": {key: [{"id": "1234567890123456789"}]}}
+                    )
+                )
+                with patch("private_actions.requests.Session", return_value=fake_http):
+                    result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                        "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+                    )
+                self.assertEqual(result["ids"], ["1234567890123456789"])
+
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "data": {"aweme_list": []}}))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            empty = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+            )
+        self.assertEqual(empty["ids"], [])
+        self.assertEqual(empty["error"], "")
+
+    def test_repost_list_accepts_top_level_and_bare_data_list_shapes(self):
+        video_id = "1234567890123456789"
+        fixtures = (
+            {"status_code": 0, "aweme_list": [{"awemeId": video_id}]},
+            {"status_code": 0, "items": [{"aweme_id": video_id}]},
+            {"status_code": 0, "data": [{"id": video_id}]},
+        )
+        for payload in fixtures:
+            with self.subTest(payload=payload):
+                fake_http = FakeHttpSession(FakeResponse(payload))
+                with patch("private_actions.requests.Session", return_value=fake_http):
+                    result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                        "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+                    )
+                self.assertEqual(result["ids"], [video_id])
+
+    def test_repost_list_ignores_invalid_and_duplicate_video_entries(self):
+        first = "1234567890123456789"
+        second = "9876543210987654321"
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "data": {
+                        "itemList": [
+                            None,
+                            {"id": "not-a-video-id"},
+                            {"awemeId": first},
+                            {"aweme_id": first},
+                            {"id": second},
+                        ]
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+            )
+        self.assertEqual(result["ids"], [first, second])
+
+    def test_invalid_list_count_or_cursor_fails_without_network_request(self):
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "data": {"items": []}}))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "session-value-123456"})
+            for kwargs in ({"count": "bad"}, {"cursor": None}, {"count": True}):
+                with self.subTest(kwargs=kwargs):
+                    result = manager.fetch_videos("12345", "reposts", **kwargs)
+                    self.assertEqual(result["error"], "invalid_request")
+        self.assertEqual(fake_http.get_calls, [])
+
+    def test_repost_list_reports_safe_api_error_and_omits_invalid_sec_uid(self):
+        fake_http = FakeHttpSession(
+            FakeResponse({"status_code": 10221, "status_msg": "private account"})
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                "12345", "reposts", sec_uid="12345"
+            )
+        self.assertEqual(result["ids"], [])
+        self.assertEqual(result["error"], "api_code_10221")
+        params = fake_http.get_calls[0][1]["params"]
+        self.assertNotIn("secUid", params)
+        self.assertEqual(params["user_id"], "12345")
+
+    def test_untrusted_thumbnail_urls_are_discarded(self):
+        for url in (
+            "https://example.invalid/cover.jpg",
+            "http://p16-sign.tiktokcdn-us.com/cover.jpg",
+            "https://user@p16-sign.tiktokcdn-us.com/cover.jpg",
+            "https://p16-sign.tiktokcdn-us.com:444/cover.jpg",
+            "https://evil-tiktokcdn.com/cover.jpg",
+        ):
+            with self.subTest(url=url):
+                fake_http = FakeHttpSession(
+                    FakeResponse(
+                        {
+                            "status_code": 0,
+                            "data": {
+                                "itemList": [
+                                    {
+                                        "id": "1234567890123456789",
+                                        "video": {"cover": {"url_list": [url]}},
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                )
+                with patch("private_actions.requests.Session", return_value=fake_http):
+                    result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                        "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+                    )
+                self.assertEqual(result["videos"][0]["cover_url"], "")
+
+    def test_thumbnail_parser_uses_first_safe_url_from_fallback_candidates(self):
+        video_id = "1234567890123456789"
+        safe_url = "https://p16-sign.tiktokcdn-us.com/cover.jpg?token=synthetic"
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "data": {
+                        "itemList": [
+                            {
+                                "id": video_id,
+                                "video": {
+                                    "cover": {
+                                        "url_list": [
+                                            "https://example.invalid/unsafe.jpg",
+                                            safe_url,
+                                        ]
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            result = TikTokManager({"sessionid": "session-value-123456"}).fetch_videos(
+                "12345", "reposts", sec_uid="MS4wLjABAAAA-synthetic"
+            )
+        self.assertEqual(result["videos"][0]["cover_url"], safe_url)
 
     def test_close_clears_cookie_jar_and_csrf_header(self):
         fake_http = FakeHttpSession()
@@ -320,6 +644,32 @@ class PrivateSectionTests(unittest.TestCase):
             ),
         )
 
+    def install_repost_session(self, count=3, has_more=False):
+        video_ids = [f"{index + 1}234567890123456789" for index in range(count)]
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "MS4wLjABAAAA-synthetic"
+        manager.fetch_videos.return_value = {
+            "ids": video_ids,
+            "videos": [
+                {
+                    "id": video_id,
+                    "description": f"Synthetic repost {index + 1}",
+                    "cover_url": "https://p16-sign.tiktokcdn-us.com/cover.jpg",
+                }
+                for index, video_id in enumerate(video_ids)
+            ],
+            "cursor": 30,
+            "has_more": has_more,
+            "error": "",
+        }
+        manager.remove_video.return_value = (True, "")
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345", "username": "sample_user"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+        return manager, video_ids
+
     def test_only_private_namespace_is_registered(self):
         self.assertEqual(len(self.fake_bot.callback_predicates), 1)
         predicate = self.fake_bot.callback_predicates[0]
@@ -353,7 +703,7 @@ class PrivateSectionTests(unittest.TestCase):
         self.fake_bot.send_message.assert_not_awaited()
         self.fake_bot.answer_callback_query.assert_awaited_once()
 
-    def test_session_message_is_deleted_before_verification_and_pii_is_not_shown(self):
+    def test_session_message_is_deleted_and_account_card_shows_only_returned_fields(self):
         self.section.pending_sessions[self.user.id] = self.section._now() + 60
         fake_manager = MagicMock()
         fake_manager.get_account_info.return_value = {
@@ -374,9 +724,36 @@ class PrivateSectionTests(unittest.TestCase):
         manager_ctor.assert_called_once()
         result_text = self.fake_bot.edit_message_text.await_args.kwargs["text"]
         self.assertIn("@sample_user", result_text)
-        self.assertNotIn("must-not-show", result_text)
+        self.assertIn("must-not-show@example.invalid", result_text)
+        self.assertIn("must-not-show", result_text)
+        self.assertIn("البريد", result_text)
+        self.assertIn("الرقم", result_text)
         fake_manager.close.assert_not_called()
         self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_account_card_is_private_and_missing_contact_fields_are_not_fabricated(self):
+        manager = MagicMock()
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"name": "Sample", "username": "sample_user", "uid": "12345"},
+            "expires_at": self.section._now() + SESSION_IDLE_TTL_SECONDS,
+        }
+
+        async def run_flow():
+            await self.section.send_menu(-100321, self.user, language="ar")
+            group_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
+            self.sent_rich.reset_mock()
+            await self.section.send_menu(321, self.user, language="ar")
+            private_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
+            return group_text, private_text
+
+        group_text, private_text = self.run_async(run_flow())
+        self.assertNotIn("12345", group_text)
+        self.assertNotIn("@sample_user", group_text)
+        self.assertIn("الحساب خاصة", group_text)
+        self.assertIn("البريد: لم يقدمه رد TikTok", private_text)
+        self.assertIn("الرقم: لم يقدمه رد TikTok", private_text)
+        manager.close.assert_not_called()
 
     def test_group_session_input_is_not_parsed(self):
         self.section.pending_sessions[self.user.id] = self.section._now() + 60
@@ -479,6 +856,421 @@ class PrivateSectionTests(unittest.TestCase):
         self.fake_bot.get_file.assert_not_awaited()
         self.fake_bot.download_file.assert_not_awaited()
         self.assertIn("المحادثة الخاصة", self.fake_bot.reply_to.await_args.args[1])
+
+    def test_repost_gallery_is_numbered_paged_and_loads_thumbnail_photos(self):
+        manager, video_ids = self.install_repost_session(count=6)
+
+        async def run_flow():
+            await self.section.callback(self.call("private:reposts"))
+            token = next(iter(self.section.repost_catalogs))
+            await self.section.callback(self.call(f"private:repost:page:{token}:1"))
+            return token
+
+        token = self.run_async(run_flow())
+        self.assertEqual(manager.fetch_videos.call_count, 1)
+        self.assertEqual(self.fake_bot.send_photo.await_count, 6)
+        self.assertGreaterEqual(self.fake_bot.delete_message.await_count, 5)
+        text = self.fake_bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("6.", text)
+        self.assertIn(video_ids[5], text)
+        callbacks = {
+            button.callback_data
+            for row in self.fake_bot.edit_message_text.await_args.kwargs["reply_markup"].keyboard
+            for button in row
+        }
+        self.assertIn(f"private:repost:select:{token}", callbacks)
+        self.assertIn(f"private:repost:count:{token}", callbacks)
+        self.assertIn(f"private:repost:all:{token}", callbacks)
+        manager.remove_video.assert_not_called()
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_selected_repost_ids_are_locked_to_confirmation_and_delete_only_after_confirm(self):
+        manager, video_ids = self.install_repost_session(count=3)
+
+        async def run_selection():
+            await self.section.callback(self.call("private:reposts"))
+            catalog_token = next(iter(self.section.repost_catalogs))
+            await self.section.callback(self.call(f"private:repost:select:{catalog_token}"))
+            await self.section.handle_message(self.private_message, "2")
+            confirmation_token, action = next(iter(self.section.confirmations.items()))
+            return confirmation_token, action
+
+        confirm_token, action = self.run_async(run_selection())
+        self.assertEqual(action["direct_ids"], [video_ids[1]])
+        self.assertEqual(action["selected_numbers"], [2])
+        self.assertIn(video_ids[1], self.fake_bot.send_message.await_args.kwargs["text"])
+        manager.remove_video.assert_not_called()
+
+        async def confirm():
+            await self.section.callback(self.call(f"private:confirm:{confirm_token}"))
+            await self.section.active_tasks[self.user.id]
+
+        self.run_async(confirm())
+        manager.remove_video.assert_called_once_with(video_ids[1], "reposts")
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_repost_count_selects_first_n_ids_and_all_selects_every_listed_id(self):
+        manager, video_ids = self.install_repost_session(count=4)
+
+        async def count_flow():
+            await self.section.callback(self.call("private:reposts"))
+            catalog_token = next(iter(self.section.repost_catalogs))
+            await self.section.callback(self.call(f"private:repost:count:{catalog_token}"))
+            await self.section.handle_message(self.private_message, "2")
+            return next(iter(self.section.confirmations.values()))
+
+        count_action = self.run_async(count_flow())
+        self.assertEqual(count_action["direct_ids"], video_ids[:2])
+        self.assertEqual(count_action["selected_numbers"], [1, 2])
+        manager.remove_video.assert_not_called()
+
+        self.section.confirmations.clear()
+        self.section.repost_catalogs.clear()
+        self.fake_bot.edit_message_text.reset_mock()
+        manager.fetch_videos.reset_mock()
+
+        async def all_flow():
+            await self.section.callback(self.call("private:reposts"))
+            catalog_token = next(iter(self.section.repost_catalogs))
+            await self.section.callback(self.call(f"private:repost:all:{catalog_token}"))
+            return next(iter(self.section.confirmations.values()))
+
+        all_action = self.run_async(all_flow())
+        self.assertEqual(all_action["direct_ids"], video_ids)
+        self.assertEqual(all_action["selected_numbers"], [1, 2, 3, 4])
+        manager.remove_video.assert_not_called()
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_unusable_repost_list_reports_read_only_failure_without_deletion(self):
+        manager, _video_ids = self.install_repost_session(count=1)
+        manager.fetch_videos.return_value = {
+            "ids": [], "videos": [], "cursor": 0, "has_more": False,
+            "error": "api_code_10221",
+        }
+        self.run_async(self.section.callback(self.call("private:reposts")))
+        text = self.fake_bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("لم يبدأ أي حذف", text)
+        self.assertIn("api_code_10221", text)
+        manager.remove_video.assert_not_called()
+        self.section.user_sessions[self.user.id]["manager"].close()
+
+    def test_catalog_fetches_multiple_pages_deduplicates_ids_and_preserves_order(self):
+        first = [str(1_000_000_000_000_000_000 + index) for index in range(30)]
+        second = [first[-1]] + [
+            str(1_000_000_000_000_000_000 + index) for index in range(30, 59)
+        ]
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "MS4wLjABAAAA-synthetic"
+        manager.fetch_videos.side_effect = [
+            {
+                "videos": [{"id": video_id, "description": "first"} for video_id in first],
+                "cursor": 30,
+                "has_more": True,
+                "error": "",
+            },
+            {
+                "videos": [{"id": video_id, "description": "second"} for video_id in second],
+                "cursor": 60,
+                "has_more": False,
+                "error": "",
+            },
+        ]
+
+        result = PrivateSection._fetch_repost_catalog(
+            manager, {"uid": "12345", "username": "sample_user"}
+        )
+
+        self.assertEqual(len(result["videos"]), 59)
+        self.assertEqual(result["videos"][0]["id"], first[0])
+        self.assertEqual(result["videos"][-1]["id"], second[-1])
+        self.assertFalse(result["truncated"])
+        self.assertEqual(
+            [call.kwargs["cursor"] for call in manager.fetch_videos.call_args_list],
+            [0, 30],
+        )
+
+    def test_catalog_caps_at_500_and_flags_more_items_as_truncated(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "MS4wLjABAAAA-synthetic"
+
+        def page(_uid, _mode, count, cursor, sec_uid):
+            self.assertEqual(count, 30)
+            self.assertEqual(sec_uid, "MS4wLjABAAAA-synthetic")
+            videos = [
+                {"id": str(1_000_000_000_000_000_000 + cursor + offset)}
+                for offset in range(30)
+            ]
+            return {
+                "videos": videos,
+                "cursor": cursor + 30,
+                "has_more": True,
+                "error": "",
+            }
+
+        manager.fetch_videos.side_effect = page
+        result = PrivateSection._fetch_repost_catalog(
+            manager, {"uid": "12345", "username": "sample_user"}
+        )
+
+        self.assertEqual(MAX_REPOST_CATALOG_ITEMS, 500)
+        self.assertEqual(MAX_REPOST_CATALOG_PAGES, 17)
+        self.assertEqual(len(result["videos"]), 500)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(manager.fetch_videos.call_count, 17)
+
+    def test_catalog_marks_mid_page_error_and_non_advancing_cursor_as_truncated(self):
+        manager = MagicMock()
+        manager.get_sec_uid.return_value = "MS4wLjABAAAA-synthetic"
+        manager.fetch_videos.side_effect = [
+            {
+                "videos": [{"id": "1234567890123456789"}],
+                "cursor": 30,
+                "has_more": True,
+                "error": "",
+            },
+            {"videos": [], "cursor": 30, "has_more": False, "error": "api_code_10221"},
+        ]
+        result = PrivateSection._fetch_repost_catalog(manager, {"uid": "12345"})
+        self.assertEqual([item["id"] for item in result["videos"]], ["1234567890123456789"])
+        self.assertTrue(result["truncated"])
+
+        manager.fetch_videos.reset_mock()
+        manager.fetch_videos.side_effect = None
+        manager.fetch_videos.return_value = {
+            "videos": [{"id": "1234567890123456789"}],
+            "cursor": 0,
+            "has_more": True,
+            "error": "",
+        }
+        stuck = PrivateSection._fetch_repost_catalog(manager, {"uid": "12345"})
+        self.assertEqual(len(stuck["videos"]), 1)
+        self.assertTrue(stuck["truncated"])
+        self.assertEqual(manager.fetch_videos.call_count, 1)
+
+    def test_select_all_on_capped_catalog_means_all_500_shown_ids(self):
+        manager, video_ids = self.install_repost_session(count=MAX_REPOST_CATALOG_ITEMS)
+        manager.fetch_videos.return_value["has_more"] = True
+
+        async def run_flow():
+            await self.section.callback(self.call("private:reposts"))
+            token = next(iter(self.section.repost_catalogs))
+            markup = self.fake_bot.edit_message_text.await_args.kwargs["reply_markup"]
+            labels = [button.text for row in markup.keyboard for button in row]
+            self.assertIn("اختيار كل المعروض", labels)
+            await self.section.callback(self.call(f"private:repost:all:{token}"))
+            return next(iter(self.section.confirmations.values()))
+
+        action = self.run_async(run_flow())
+        self.assertEqual(len(action["direct_ids"]), MAX_REPOST_CATALOG_ITEMS)
+        self.assertEqual(action["direct_ids"], video_ids)
+        self.assertTrue(action["catalog_truncated"])
+        manager.remove_video.assert_not_called()
+        manager.close()
+
+    def test_gallery_callbacks_reject_expired_or_foreign_catalogs(self):
+        manager, video_ids = self.install_repost_session(count=1)
+        self.section.repost_catalogs["expired-list"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "manager": manager,
+            "videos": [{"id": video_ids[0]}],
+            "expires_at": 0,
+        }
+
+        async def run_flow():
+            await self.section.callback(self.call("private:repost:select:expired-list"))
+            self.section.repost_catalogs["owned-list"] = {
+                "user_id": self.user.id,
+                "chat_id": 321,
+                "manager": manager,
+                "videos": [{"id": video_ids[0]}],
+                "expires_at": self.section._now() + 60,
+            }
+            foreign_user = SimpleNamespace(id=999, language_code="ar")
+            foreign = SimpleNamespace(
+                id="foreign-user-callback",
+                data="private:repost:select:owned-list",
+                from_user=foreign_user,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=321, type="private"), message_id=777
+                ),
+            )
+            await self.section.callback(foreign)
+            wrong_chat = SimpleNamespace(
+                id="wrong-chat-callback",
+                data="private:repost:select:owned-list",
+                from_user=self.user,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=322, type="private"), message_id=778
+                ),
+            )
+            await self.section.callback(wrong_chat)
+
+        self.run_async(run_flow())
+        self.assertNotIn(self.user.id, self.section.pending_selections)
+        self.assertNotIn("expired-list", self.section.repost_catalogs)
+        self.assertEqual(self.fake_bot.answer_callback_query.await_count, 3)
+        self.assertTrue(all(call.kwargs.get("show_alert") for call in self.fake_bot.answer_callback_query.await_args_list))
+        manager.remove_video.assert_not_called()
+        manager.close()
+
+    def test_confirmation_expiry_and_wrong_owner_do_not_start_or_consume_it(self):
+        manager = MagicMock()
+        replacement_manager = MagicMock()
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {"uid": "12345"},
+            "expires_at": self.section._now() + 60,
+        }
+        self.section.confirmations["expired-confirm"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "reposts",
+            "count": 1,
+            "direct_ids": ["1234567890123456789"],
+            "manager": manager,
+            "expires_at": 0,
+        }
+        self.section.confirmations["foreign-confirm"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "reposts",
+            "count": 1,
+            "direct_ids": ["1234567890123456789"],
+            "manager": manager,
+            "expires_at": self.section._now() + 60,
+        }
+        self.section.confirmations["changed-session-confirm"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "reposts",
+            "count": 1,
+            "direct_ids": ["1234567890123456789"],
+            "manager": manager,
+            "expires_at": self.section._now() + 60,
+        }
+
+        async def run_flow():
+            await self.section.callback(self.call("private:confirm:expired-confirm"))
+            foreign_user = SimpleNamespace(id=999, language_code="ar")
+            foreign = SimpleNamespace(
+                id="foreign-confirm-callback",
+                data="private:confirm:foreign-confirm",
+                from_user=foreign_user,
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=321, type="private"), message_id=777
+                ),
+            )
+            await self.section.callback(foreign)
+            self.section.user_sessions[self.user.id]["manager"] = replacement_manager
+            await self.section.callback(self.call("private:confirm:changed-session-confirm"))
+
+        self.run_async(run_flow())
+        self.assertIn("expired-confirm", self.section.confirmations)
+        self.assertIn("foreign-confirm", self.section.confirmations)
+        self.assertIn("changed-session-confirm", self.section.confirmations)
+        self.assertEqual(self.section.active_tasks, {})
+        manager.remove_video.assert_not_called()
+        manager.close()
+        replacement_manager.close()
+
+    def test_confirmation_token_is_not_consumed_if_an_operation_is_already_active(self):
+        manager = MagicMock()
+        self.section.user_sessions[self.user.id] = {
+            "manager": manager,
+            "info": {},
+            "expires_at": self.section._now() + 60,
+        }
+        self.section.confirmations["still-available"] = {
+            "user_id": self.user.id,
+            "chat_id": 321,
+            "mode": "likes",
+            "count": 1,
+            "expires_at": self.section._now() + 60,
+        }
+        self.section.active_tasks[self.user.id] = object()
+
+        self.run_async(self.section.callback(self.call("private:confirm:still-available")))
+
+        self.assertIn("still-available", self.section.confirmations)
+        manager.remove_video.assert_not_called()
+        self.section.active_tasks.clear()
+        manager.close()
+
+    def test_session_logout_during_catalog_fetch_prevents_catalog_storage(self):
+        manager, _video_ids = self.install_repost_session(count=1)
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def pause_fetch(*_args):
+            waiting.set()
+            await release.wait()
+            return {
+                "videos": [{"id": "1234567890123456789", "description": "synthetic"}],
+                "error": "",
+                "truncated": False,
+            }
+
+        async def run_flow():
+            with patch("private_section.asyncio.to_thread", side_effect=pause_fetch):
+                loading = asyncio.create_task(
+                    self.section._begin_repost_catalog(self.user.id, 321, False)
+                )
+                await waiting.wait()
+                await self.section.callback(self.call("private:logout"))
+                release.set()
+                await loading
+
+        self.run_async(run_flow())
+        self.assertNotIn(self.user.id, self.section.user_sessions)
+        self.assertEqual(self.section.repost_catalogs, {})
+        self.assertNotIn(self.user.id, self.section.repost_loads)
+        self.assertIn("تغيّرت الجلسة", self.fake_bot.edit_message_text.await_args.kwargs["text"])
+        manager.close.assert_called_once()
+
+    def test_concurrent_repost_list_requests_do_not_start_duplicate_fetches(self):
+        manager, _video_ids = self.install_repost_session(count=1)
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        fetch_calls = []
+
+        async def pause_fetch(*_args):
+            fetch_calls.append(1)
+            waiting.set()
+            await release.wait()
+            return {
+                "videos": [{"id": "1234567890123456789", "description": "synthetic"}],
+                "error": "",
+                "truncated": False,
+            }
+
+        async def run_flow():
+            with patch("private_section.asyncio.to_thread", side_effect=pause_fetch):
+                loading = asyncio.create_task(
+                    self.section._begin_repost_catalog(self.user.id, 321, False)
+                )
+                await waiting.wait()
+                await self.section.callback(self.call("private:reposts"))
+                release.set()
+                await loading
+
+        self.run_async(run_flow())
+        self.assertEqual(fetch_calls, [1])
+        self.assertEqual(len(self.section.repost_catalogs), 1)
+        self.assertNotIn(self.user.id, self.section.repost_loads)
+        self.assertIn("قيد التحميل", self.fake_bot.send_message.await_args.kwargs["text"])
+        manager.close()
+
+    def test_gallery_callback_data_stays_within_telegram_limit(self):
+        token = self.section._short_token()
+        markup = self.section._repost_gallery_markup(token, 98, 100, False, True)
+        callback_data = [
+            button.callback_data
+            for row in markup.keyboard
+            for button in row
+        ]
+        self.assertTrue(callback_data)
+        self.assertLessEqual(max(map(len, callback_data)), 64)
 
     def test_count_input_only_creates_confirmation_without_deleting(self):
         manager = SimpleNamespace(close=MagicMock())

@@ -6,7 +6,7 @@ process. This module never persists, prints, or returns raw cookie values.
 
 import json
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -14,6 +14,16 @@ import requests
 TIKTOK_BASE_URL = "https://www.tiktok.com"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_VIDEO_ID_LENGTH = 25
+TIKTOK_THUMBNAIL_HOST_SUFFIXES = (
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokcdn-in.com",
+    "tiktokv.com",
+    "tiktokv.us",
+    "ibytedtos.com",
+    "byteoversea.com",
+)
 ALLOWED_COOKIE_NAMES = frozenset(
     {
         "cmpl_token",
@@ -80,6 +90,93 @@ def _safe_cookie_value(value):
     if not value or len(value) > 16_384 or any(ch in value for ch in "\r\n;"):
         return ""
     return value
+
+
+def _first_account_text(containers, names):
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for name in names:
+            value = container.get(name)
+            if not isinstance(value, (str, int)) or isinstance(value, bool):
+                continue
+            text = str(value).strip()
+            if (
+                text
+                and len(text) <= 256
+                and not any(ord(char) < 32 or ord(char) == 127 for char in text)
+            ):
+                return text
+    return ""
+
+
+def _valid_sec_uid(value):
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return ""
+    text = str(value).strip()
+    if (
+        len(text) < 8
+        or len(text) > 256
+        or text.isdecimal()
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", text)
+    ):
+        return ""
+    return text
+
+
+def _iter_url_candidates(value):
+    if isinstance(value, str):
+        candidate = value.strip()
+        if candidate:
+            yield candidate
+        return
+    if isinstance(value, dict):
+        for key in ("url_list", "urlList", "urls", "url"):
+            yield from _iter_url_candidates(value.get(key))
+    elif isinstance(value, list):
+        for candidate in value:
+            yield from _iter_url_candidates(candidate)
+
+
+def _first_url(value):
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("url_list", "urlList", "urls", "url"):
+            candidate = _first_url(value.get(key))
+            if candidate:
+                return candidate
+    if isinstance(value, list):
+        for candidate_value in value:
+            candidate = _first_url(candidate_value)
+            if candidate:
+                return candidate
+    return ""
+
+
+def _safe_thumbnail_url(value):
+    for candidate in _iter_url_candidates(value):
+        try:
+            parsed = urlparse(candidate)
+            host = (parsed.hostname or "").casefold()
+            has_port = parsed.port is not None
+        except Exception:
+            continue
+        if (
+            parsed.scheme != "https"
+            or not host
+            or parsed.username
+            or parsed.password
+            or has_port
+            or parsed.fragment
+            or not any(
+                host == suffix or host.endswith("." + suffix)
+                for suffix in TIKTOK_THUMBNAIL_HOST_SUFFIXES
+            )
+        ):
+            continue
+        return candidate
+    return ""
 
 
 def _add_cookie(cookies, name, value):
@@ -230,7 +327,7 @@ class TikTokManager:
         return value if isinstance(value, dict) else None
 
     def get_account_info(self):
-        """Verify the session and return only a display name and account handle."""
+        """Verify a session and return only TikTok-provided account fields."""
         if self._closed:
             return {"valid": False}
         for endpoint in (
@@ -252,14 +349,27 @@ class TikTokManager:
             success = payload.get("message") == "success" or payload.get("status_code") in (0, "0")
             if not success:
                 continue
-            user_id = str(data.get("user_id_str") or data.get("user_id") or "")
-            username = str(data.get("username") or "").strip().lstrip("@")
+            containers = [data]
+            for key in ("user", "account", "user_info", "account_info"):
+                nested = data.get(key)
+                if isinstance(nested, dict):
+                    containers.append(nested)
+            user_id = _first_account_text(
+                containers, ("user_id_str", "user_id", "uid", "id")
+            )
+            username = _first_account_text(
+                containers, ("username", "unique_id", "uniqueId")
+            ).lstrip("@")
+            if username and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", username):
+                username = ""
             if not user_id and not username:
                 continue
-            display_name = str(
-                data.get("screen_name") or data.get("name") or username or ""
-            ).strip()
-            if (not display_name or display_name.lower().startswith("user")) and username:
+            display_name = _first_account_text(
+                containers, ("screen_name", "name", "nickname", "display_name")
+            ) or username
+            profile_user = {}
+            profile_stats = {}
+            if username and not self._closed:
                 try:
                     profile = self.session.get(
                         f"{TIKTOK_BASE_URL}/@{quote(username, safe='._-')}",
@@ -274,36 +384,81 @@ class TikTokManager:
                         )
                         if match:
                             document = json.loads(match.group(1))
-                            user = (
+                            user_info = (
                                 document.get("__DEFAULT_SCOPE__", {})
                                 .get("webapp.user-detail", {})
                                 .get("userInfo", {})
-                                .get("user", {})
                             )
-                            display_name = str(user.get("nickname") or display_name)
+                            if isinstance(user_info, dict):
+                                candidate_user = user_info.get("user")
+                                candidate_stats = user_info.get("stats")
+                                if isinstance(candidate_user, dict):
+                                    profile_user = candidate_user
+                                if isinstance(candidate_stats, dict):
+                                    profile_stats = candidate_stats
                 except Exception:
                     pass
-            return {
+            profile_containers = containers + [profile_user, profile_stats]
+            profile_name = _first_account_text(
+                [profile_user], ("nickname", "display_name", "screen_name", "name")
+            )
+            if profile_name and (not display_name or display_name.lower().startswith("user")):
+                display_name = profile_name
+            info = {
                 "valid": True,
                 "uid": user_id or "",
                 "username": username,
                 "name": display_name or username,
             }
+            sec_uid = _valid_sec_uid(
+                _first_account_text(profile_containers, ("secUid", "sec_uid", "secuid"))
+            )
+            if sec_uid:
+                info["sec_uid"] = sec_uid
+            bio = _first_account_text(
+                [profile_user], ("signature", "bioDescription", "bio", "description")
+            )
+            if bio:
+                info["bio"] = bio[:500]
+            for output_key, aliases in (
+                ("followers", ("followerCount", "follower_count", "followers")),
+                ("following", ("followingCount", "following_count", "following")),
+                ("likes", ("heartCount", "heart_count", "likes")),
+                ("videos", ("videoCount", "video_count", "videos")),
+            ):
+                value = _first_account_text([profile_stats], aliases)
+                if value:
+                    info[output_key] = value
+            if isinstance(profile_user.get("verified"), bool):
+                info["verified"] = profile_user["verified"]
+            email = _first_account_text(
+                profile_containers, ("email", "email_address", "emailAddress")
+            )
+            phone = _first_account_text(
+                profile_containers,
+                ("mobile", "phone", "phone_number", "phoneNumber"),
+            )
+            if email:
+                info["email"] = email
+            if phone:
+                info["phone"] = phone
+            return info
         return {"valid": False}
 
     def get_sec_uid(self, uid, username=""):
-        if uid and str(uid).startswith("MS4wLjABAAAA"):
-            return str(uid)
+        supplied = _valid_sec_uid(uid)
+        if supplied:
+            return supplied
         clean_user = str(username or "").strip().lstrip("@")
         if not clean_user or self._closed:
-            return str(uid or "")
+            return ""
         try:
             response = self.session.get(
                 f"{TIKTOK_BASE_URL}/@{quote(clean_user, safe='._-')}",
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             if response.status_code != 200:
-                return str(uid or "")
+                return ""
             match = re.search(
                 r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" '
                 r'type="application/json">(.*?)</script>',
@@ -311,7 +466,7 @@ class TikTokManager:
                 flags=re.DOTALL,
             )
             if not match:
-                return str(uid or "")
+                return ""
             document = json.loads(match.group(1))
             user = (
                 document.get("__DEFAULT_SCOPE__", {})
@@ -319,24 +474,42 @@ class TikTokManager:
                 .get("userInfo", {})
                 .get("user", {})
             )
-            return str(user.get("secUid") or uid or "")
+            return _valid_sec_uid(user.get("secUid") or user.get("sec_uid") or "")
         except Exception:
-            return str(uid or "")
+            return ""
 
     def fetch_videos(self, uid, mode, count=30, cursor=0, sec_uid=""):
-        """Fetch only the selected likes/reposts list; never fall back to all videos."""
+        """Fetch one page of likes/reposts, preserving safe IDs and thumbnail metadata."""
         if self._closed or mode not in {"likes", "reposts"}:
-            return {"ids": [], "cursor": cursor, "has_more": False, "error": "unavailable"}
+            return {
+                "ids": [], "videos": [], "cursor": cursor,
+                "has_more": False, "error": "unavailable",
+            }
+        if isinstance(count, bool) or isinstance(cursor, bool):
+            return {
+                "ids": [], "videos": [], "cursor": 0,
+                "has_more": False, "error": "invalid_request",
+            }
+        try:
+            count_value = max(1, min(int(count), 30))
+            cursor_number = max(0, int(cursor))
+        except (TypeError, ValueError, OverflowError):
+            return {
+                "ids": [], "videos": [], "cursor": 0,
+                "has_more": False, "error": "invalid_request",
+            }
         endpoint = "favorite" if mode == "likes" else "repost"
         params = {
             "aid": "1988",
-            "count": max(1, min(int(count), 30)),
-            "cursor": max(0, int(cursor)),
-            "secUid": str(sec_uid or uid or ""),
+            "count": count_value,
+            "cursor": cursor_number,
         }
+        valid_sec_uid = _valid_sec_uid(sec_uid)
+        if valid_sec_uid and valid_sec_uid != str(uid or ""):
+            params["secUid"] = valid_sec_uid
         if uid:
             params["user_id"] = str(uid)
-        last_response = None
+        last_error = "request_failed"
         for include_user_id in (True, False):
             request_params = dict(params)
             if not include_user_id:
@@ -352,40 +525,108 @@ class TikTokManager:
                 payload = None
             if not payload:
                 continue
-            last_response = payload
-            code = payload.get("status_code", 0)
-            if code not in (0, "0", None):
+            code = payload.get("status_code")
+            message = str(payload.get("status_msg") or payload.get("message") or "").lower()
+            if code not in (0, "0", None) and message not in {"success", "ok"}:
+                code_text = str(code)
+                last_error = (
+                    f"api_code_{code_text}"
+                    if code_text.isascii() and code_text.isdecimal() and len(code_text) <= 8
+                    else "list_unavailable"
+                )
                 continue
-            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-            items = payload.get("itemList") or payload.get("aweme_list") or data.get("itemList") or []
-            ids = []
-            if isinstance(items, list):
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    video_id = str(item.get("id") or item.get("aweme_id") or "")
-                    if re.fullmatch(r"\d{10,25}", video_id) and video_id not in ids:
-                        ids.append(video_id)
-            if ids:
-                next_cursor = payload.get("cursor", cursor)
-                try:
-                    next_cursor = int(next_cursor)
-                except (TypeError, ValueError):
-                    next_cursor = cursor
-                return {
-                    "ids": ids[: max(1, min(int(count), 30))],
-                    "cursor": next_cursor,
-                    "has_more": bool(payload.get("hasMore", payload.get("has_more", False))),
-                    "error": "",
-                }
-            message = payload.get("status_msg") or payload.get("message") or ""
-            if message and str(message).lower() not in {"success", "ok"}:
+
+            data = payload.get("data")
+            containers = [payload]
+            if isinstance(data, dict):
+                containers.append(data)
+            list_keys = ("itemList", "aweme_list", "item_list", "items")
+            item_list = next(
+                (
+                    candidate
+                    for container in containers
+                    for key in list_keys
+                    if isinstance((candidate := container.get(key)), list)
+                    and candidate
+                ),
+                None,
+            )
+            if item_list is None:
+                item_list = next(
+                    (
+                        candidate
+                        for container in containers
+                        for key in list_keys
+                        if isinstance((candidate := container.get(key)), list)
+                    ),
+                    None,
+                )
+            if item_list is None and isinstance(data, list):
+                item_list = data
+            if item_list is None:
+                last_error = "list_unavailable"
                 continue
+
+            videos = []
+            seen_ids = set()
+            for item in item_list:
+                if not isinstance(item, dict):
+                    continue
+                video_id = str(
+                    item.get("id") or item.get("aweme_id") or item.get("awemeId") or ""
+                )
+                if not re.fullmatch(rf"\d{{10,{MAX_VIDEO_ID_LENGTH}}}", video_id):
+                    continue
+                if video_id in seen_ids:
+                    continue
+                seen_ids.add(video_id)
+                video_meta = item.get("video") if isinstance(item.get("video"), dict) else {}
+                cover = (
+                    video_meta.get("cover")
+                    or video_meta.get("origin_cover")
+                    or video_meta.get("dynamic_cover")
+                    or item.get("cover")
+                )
+                videos.append(
+                    {
+                        "id": video_id,
+                        "description": _first_account_text(
+                            [item], ("desc", "description")
+                        )[:500],
+                        "cover_url": _safe_thumbnail_url(cover),
+                    }
+                )
+
+            api_cursor_value = payload.get("cursor")
+            if api_cursor_value is None and isinstance(data, dict):
+                api_cursor_value = data.get("cursor")
+            try:
+                next_cursor = (
+                    int(api_cursor_value)
+                    if api_cursor_value is not None
+                    else cursor_number
+                )
+            except (TypeError, ValueError):
+                next_cursor = cursor_number
+            has_more_value = payload.get("hasMore", payload.get("has_more"))
+            if has_more_value is None and isinstance(data, dict):
+                has_more_value = data.get("hasMore", data.get("has_more"))
+            has_more = str(has_more_value).strip().lower() not in {
+                "", "0", "false", "no", "none", "null"
+            }
+            return {
+                "ids": [video["id"] for video in videos[:count_value]],
+                "videos": videos[:count_value],
+                "cursor": next_cursor,
+                "has_more": has_more,
+                "error": "",
+            }
         return {
             "ids": [],
+            "videos": [],
             "cursor": cursor,
             "has_more": False,
-            "error": "list_unavailable" if last_response else "request_failed",
+            "error": last_error,
         }
 
     def remove_video(self, video_id, mode):
