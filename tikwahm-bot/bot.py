@@ -2471,13 +2471,13 @@ _WELCOME_COPY = {
     "ar": {
         "greeting": "• مرحباً ~ {name} 👋 في بوت معلومات تيك توك",
         "description": (
-            "❝ بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
+            "بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
             "والمتقدمة للحسابات، وتحميل الفيديوهات والصور والستوري والموسيقى، واستخدام أدوات "
             "إدارة الحساب، إضافة إلى خدمات التفاعل مثل زيادة المشاهدات والمتابعين والإعجابات، "
-            "مع نظام بحث متكامل عبر اليوزر أو الرقم أو البريد أو الـ ID. ❞"
+            "مع نظام بحث متكامل عبر اليوزر أو الرقم أو البريد أو الـ ID."
         ),
         "send": "أرسل يوزر أو رابط مقطع.",
-        "sections": "❝ يمكنك استخدام الأقسام من الأزرار بالأسفل. ❞",
+        "sections": "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
         "private": "القسم الخاص 🔐",
         "search": "قسم البحث 🪐",
         "download": "قسم التحميل ⬇️",
@@ -2486,13 +2486,13 @@ _WELCOME_COPY = {
     "en": {
         "greeting": "• Welcome ~ {name} 👋 to the TikTok Info Bot",
         "description": (
-            "❝ An advanced bot with a powerful set of TikTok tools. Get public and advanced "
+            "An advanced bot with a powerful set of TikTok tools. Get public and advanced "
             "account information, download videos, photos, stories, and music, use account "
             "management tools, and access engagement services such as increasing views, "
-            "followers, and likes—with integrated search by username, phone number, email, or ID. ❞"
+            "followers, and likes—with integrated search by username, phone number, email, or ID."
         ),
         "send": "Send a username or a video link.",
-        "sections": "❝ Use the sections from the buttons below. ❞",
+        "sections": "Use the sections from the buttons below.",
         "private": "Private Section 🔐",
         "search": "Search Section 🪐",
         "download": "Download Section ⬇️",
@@ -2565,9 +2565,15 @@ def _welcome_rich_message(user, language):
     return {
         "blocks": [
             {"type": "paragraph", "text": copy["greeting"].format(name=name)},
-            {"type": "paragraph", "text": copy["description"]},
+            {
+                "type": "blockquote",
+                "blocks": [{"type": "paragraph", "text": copy["description"]}],
+            },
             {"type": "paragraph", "text": copy["send"]},
-            {"type": "paragraph", "text": copy["sections"]},
+            {
+                "type": "blockquote",
+                "blocks": [{"type": "paragraph", "text": copy["sections"]}],
+            },
         ],
         "is_rtl": language == "ar",
     }

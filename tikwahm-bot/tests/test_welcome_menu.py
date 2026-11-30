@@ -37,17 +37,25 @@ class WelcomeMenuTests(unittest.TestCase):
             id=101, first_name="وهم", language_code="ar"
         )
         message = bot._welcome_rich_message(user, "ar")
-        paragraphs = [
-            block["text"] for block in message["blocks"]
-            if block.get("type") == "paragraph"
-        ]
+        blocks = message["blocks"]
 
         self.assertEqual(
-            paragraphs[0], "• مرحباً ~ وهم 👋 في بوت معلومات تيك توك"
+            [block["type"] for block in blocks],
+            ["paragraph", "blockquote", "paragraph", "blockquote"],
         )
-        self.assertIn("❝ بوت متقدم يوفر مجموعة قوية من أدوات TikTok", paragraphs[1])
-        self.assertEqual(paragraphs[2], "أرسل يوزر أو رابط مقطع.")
-        self.assertEqual(paragraphs[3], "❝ يمكنك استخدام الأقسام من الأزرار بالأسفل. ❞")
+        self.assertEqual(blocks[0]["text"], "• مرحباً ~ وهم 👋 في بوت معلومات تيك توك")
+        self.assertEqual(
+            blocks[1]["blocks"][0]["text"],
+            "بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
+            "والمتقدمة للحسابات، وتحميل الفيديوهات والصور والستوري والموسيقى، واستخدام أدوات "
+            "إدارة الحساب، إضافة إلى خدمات التفاعل مثل زيادة المشاهدات والمتابعين والإعجابات، "
+            "مع نظام بحث متكامل عبر اليوزر أو الرقم أو البريد أو الـ ID.",
+        )
+        self.assertEqual(blocks[2]["text"], "أرسل يوزر أو رابط مقطع.")
+        self.assertEqual(
+            blocks[3]["blocks"][0]["text"],
+            "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
+        )
         self.assertEqual(self.button_rows(message), [])
         keyboard = bot._welcome_inline_keyboard("ar")
         rows = keyboard.to_dict()["inline_keyboard"]
@@ -64,6 +72,23 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertEqual(bot._welcome_button_action("تغيير اللغة 🌐", "ar"), "change_language")
         self.assertEqual(bot._welcome_button_action("قسم البحث", "ar"), "search")
         self.assertIsNone(bot._welcome_button_action("تحميل الفيديو", "ar"))
+
+    def test_english_welcome_uses_matching_quote_blocks(self):
+        message = bot._welcome_rich_message(
+            SimpleNamespace(first_name="Taylor", language_code="en"), "en"
+        )
+        self.assertEqual(
+            [block["type"] for block in message["blocks"]],
+            ["paragraph", "blockquote", "paragraph", "blockquote"],
+        )
+        self.assertEqual(
+            message["blocks"][1]["blocks"][0]["text"],
+            bot._WELCOME_COPY["en"]["description"],
+        )
+        self.assertEqual(
+            message["blocks"][3]["blocks"][0]["text"],
+            bot._WELCOME_COPY["en"]["sections"],
+        )
 
     def test_english_inline_keyboard_preserves_layout_and_button_actions(self):
         keyboard = bot._welcome_inline_keyboard("en")

@@ -171,10 +171,15 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         self.assertEqual(json.loads(params["reply_parameters"]), {"message_id": 101})
         rich_message = json.loads(params["rich_message"])
         self.assertTrue(rich_message["is_rtl"])
-        paragraphs = [block["text"] for block in rich_message["blocks"] if block["type"] == "paragraph"]
-        self.assertEqual(paragraphs[0], "• مرحباً ~ Test User 👋 في بوت معلومات تيك توك")
-        self.assertEqual(paragraphs[1], bot._WELCOME_COPY["ar"]["description"])
-        self.assertEqual(paragraphs[2:], ["أرسل يوزر أو رابط مقطع.", "❝ يمكنك استخدام الأقسام من الأزرار بالأسفل. ❞"])
+        blocks = rich_message["blocks"]
+        self.assertEqual(
+            [block["type"] for block in blocks],
+            ["paragraph", "blockquote", "paragraph", "blockquote"],
+        )
+        self.assertEqual(blocks[0]["text"], "• مرحباً ~ Test User 👋 في بوت معلومات تيك توك")
+        self.assertEqual(blocks[1]["blocks"][0]["text"], bot._WELCOME_COPY["ar"]["description"])
+        self.assertEqual(blocks[2]["text"], "أرسل يوزر أو رابط مقطع.")
+        self.assertEqual(blocks[3]["blocks"][0]["text"], bot._WELCOME_COPY["ar"]["sections"])
         self.assertEqual(
             [block for block in rich_message["blocks"] if block["type"] == "buttons"],
             [],
