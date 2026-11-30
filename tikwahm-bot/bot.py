@@ -101,6 +101,8 @@ TIKTOK_DOWNLOAD_ENDPOINT = f"{FINTOK_API_URL}/download"
 TIKTOK_API_TIMEOUT_SECONDS = 30
 TIKTOK_MEDIA_TIMEOUT_SECONDS = 45
 MAX_TIKTOK_VIDEO_BYTES = 47 * 1024 * 1024
+MAX_TIKTOK_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_TIKTOK_PHOTOS = 35
 TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS = 10 * 60
 TIKTOK_PROGRESS_INTERVAL_SECONDS = 1.0
 TIKTOK_SHORT_LINK_HOSTS = frozenset({
@@ -118,6 +120,7 @@ _INLINE_QUERY_LAST_SEARCH_AT = OrderedDict()
 _INLINE_QUERY_LOCK = asyncio.Lock()
 _RETRY_IN_PROGRESS = set()
 _TIKTOK_DOWNLOAD_PENDING = {}
+_TIKTOK_PHOTO_PENDING = {}
 _TIKTOK_DOWNLOAD_ACTIVE = set()
 _TIKTOK_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(1)
 _TIKTOK_DOWNLOAD_CONTROL_SESSIONS = {}
@@ -1828,6 +1831,26 @@ def _extract_tiktok_video_url(text):
     return None
 
 
+def _extract_tiktok_photo_url(text):
+    # TikTok may share a photo carousel using a short or /video/ URL too.
+    video_or_short_url = _extract_tiktok_video_url(text)
+    if video_or_short_url:
+        return video_or_short_url
+    matches = re.findall(r"https?://[^\s<>\"']+", text or "", flags=re.IGNORECASE)
+    if len(matches) != 1:
+        return None
+    candidate = matches[0].rstrip(".,!?)]}»")
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (parsed.scheme.lower() not in {"http", "https"} or parsed.username
+                or parsed.password or parsed.port or host not in TIKTOK_PAGE_LINK_HOSTS):
+            return None
+    except ValueError:
+        return None
+    return candidate if re.search(r"/@[^/]+/photo/\d+(?:/|$)", parsed.path, re.IGNORECASE) else None
+
+
 def _tiktok_download_key(message):
     chat_id = getattr(getattr(message, "chat", None), "id", None)
     user_id = getattr(getattr(message, "from_user", None), "id", None)
@@ -1845,6 +1868,19 @@ def _pending_tiktok_download_key(message):
         return None
     if expires_at <= time.monotonic():
         _TIKTOK_DOWNLOAD_PENDING.pop(key, None)
+        return None
+    return key
+
+
+def _pending_tiktok_photo_key(message):
+    key = _tiktok_download_key(message)
+    if key is None:
+        return None
+    expires_at = _TIKTOK_PHOTO_PENDING.get(key)
+    if expires_at is None:
+        return None
+    if expires_at <= time.monotonic():
+        _TIKTOK_PHOTO_PENDING.pop(key, None)
         return None
     return key
 
@@ -1900,6 +1936,86 @@ def _request_tiktok_video_details(url):
         raise _TikTokVideoDownloadError("مصدر الفيديو أعاد رابطًا غير صالح.")
     title = html.unescape(str(payload.get("title") or "")).strip()[:900]
     return media_url, title
+
+
+class _TikTokPhotoDownloadError(Exception):
+    pass
+
+
+def _request_tiktok_photo_details(url):
+    if not _extract_tiktok_photo_url(url):
+        raise _TikTokPhotoDownloadError("أرسل رابط منشور صور TikTok صحيحًا.")
+    request = urllib.request.Request(
+        TIKTOK_DOWNLOAD_ENDPOINT,
+        data=urlencode({"urlInput": url}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": "Mozilla/5.0",
+            "Origin": "https://fintok.pages.dev",
+            "Referer": "https://fintok.pages.dev/download/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=TIKTOK_API_TIMEOUT_SECONDS) as response:
+            raw_data = response.read(256_001)
+    except Exception as exc:
+        raise _TikTokPhotoDownloadError("تعذر الاتصال بمصدر الصور الآن. حاول لاحقًا.") from exc
+    if len(raw_data) > 256_000:
+        raise _TikTokPhotoDownloadError("استجابة مصدر الصور كبيرة أو غير صالحة.")
+    try:
+        payload = json.loads(raw_data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _TikTokPhotoDownloadError("تعذر قراءة استجابة مصدر الصور.") from exc
+    if isinstance(payload, dict) and payload.get("type") == "video":
+        raise _TikTokPhotoDownloadError("المصدر تعامل مع الرابط كفيديو ولم يُرجع صورًا. استخدم زر تحميل الفيديو.")
+    images = payload.get("images") if isinstance(payload, dict) and payload.get("type") == "images" else None
+    if not isinstance(images, list) or not images:
+        raise _TikTokPhotoDownloadError("لم يعثر المصدر على صور لهذا الرابط. تأكد أن المنشور عام.")
+    if len(images) > MAX_TIKTOK_PHOTOS:
+        raise _TikTokPhotoDownloadError("عدد الصور أكبر من الحد المسموح به.")
+    if not all(isinstance(url, str) and _is_trusted_tiktok_media_url(url) for url in images):
+        raise _TikTokPhotoDownloadError("مصدر الصور أعاد رابطًا غير موثوق.")
+    return images
+
+
+class _TikTokPhotoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+        if not _is_trusted_tiktok_media_url(new_url):
+            raise _TikTokPhotoDownloadError("أوقفنا تحويلًا إلى مصدر صور غير موثوق.")
+        return super().redirect_request(request, file_pointer, code, message, headers, new_url)
+
+
+def _download_tiktok_photo(media_url):
+    if not _is_trusted_tiktok_media_url(media_url):
+        raise _TikTokPhotoDownloadError("رابط الصورة غير موثوق.")
+    request = urllib.request.Request(media_url, headers={
+        "Accept": "image/*,application/octet-stream",
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://www.tiktok.com/",
+    })
+    try:
+        opener = urllib.request.build_opener(_TikTokPhotoRedirectHandler())
+        with opener.open(request, timeout=TIKTOK_MEDIA_TIMEOUT_SECONDS) as response:
+            content_type = response.headers.get_content_type()
+            if not content_type.startswith("image/") and content_type != "application/octet-stream":
+                raise _TikTokPhotoDownloadError("المصدر لم يُرجع صورة صالحة.")
+            length = response.headers.get("Content-Length")
+            if length and length.isdigit() and int(length) > MAX_TIKTOK_PHOTO_BYTES:
+                raise _TikTokPhotoDownloadError("إحدى الصور أكبر من الحد المسموح لإرسالها.")
+            data = response.read(MAX_TIKTOK_PHOTO_BYTES + 1)
+        if len(data) > MAX_TIKTOK_PHOTO_BYTES:
+            raise _TikTokPhotoDownloadError("إحدى الصور أكبر من الحد المسموح لإرسالها.")
+        with Image.open(BytesIO(data)) as image:
+            image_format = image.format
+            image.verify()
+        if image_format not in {"JPEG", "PNG"}:
+            raise _TikTokPhotoDownloadError("صيغة الصورة غير مدعومة للإرسال.")
+        return data, "jpg" if image_format == "JPEG" else "png"
+    except _TikTokPhotoDownloadError:
+        raise
+    except Exception as exc:
+        raise _TikTokPhotoDownloadError("تعذر تنزيل صورة صالحة من المصدر.") from exc
 
 
 class _TikTokMediaRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -2301,6 +2417,60 @@ async def _process_tiktok_video_message(message, url):
         _TIKTOK_DOWNLOAD_CONTROL_SESSIONS.pop(session_id, None)
         if key is not None:
             _TIKTOK_DOWNLOAD_ACTIVE.discard(key)
+
+
+async def _process_tiktok_photo_message(message, url):
+    chat_id = message.chat.id
+    key = _tiktok_download_key(message)
+    language = _user_language(getattr(message, "from_user", None))
+    if key is not None and key in _TIKTOK_DOWNLOAD_ACTIVE:
+        await bot.reply_to(message, "A download is already in progress." if language == "en" else "يوجد تنزيل جارٍ بالفعل؛ انتظر حتى يكتمل.")
+        return False
+    if key is not None:
+        _TIKTOK_DOWNLOAD_ACTIVE.add(key)
+    status = None
+    sent_count = 0
+    try:
+        status = await bot.send_message(
+            chat_id=chat_id,
+            text="Finding photos..." if language == "en" else "جارٍ البحث عن الصور...",
+            reply_to_message_id=getattr(message, "message_id", None),
+        )
+        async with _TIKTOK_DOWNLOAD_SEMAPHORE:
+            image_urls = await asyncio.to_thread(_request_tiktok_photo_details, url)
+            for index, image_url in enumerate(image_urls, 1):
+                image_bytes, extension = await asyncio.to_thread(_download_tiktok_photo, image_url)
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=types.InputFile(BytesIO(image_bytes), file_name=f"tiktok_photo_{index}.{extension}"),
+                    reply_to_message_id=getattr(message, "message_id", None),
+                )
+                sent_count += 1
+        text = (f"✅ Sent {sent_count} photo(s)." if language == "en"
+                else f"✅ اكتمل التنزيل وأُرسلت {sent_count} صورة.")
+        await bot.edit_message_text(chat_id=chat_id, message_id=status.message_id, text=text)
+        return True
+    except _TikTokPhotoDownloadError as exc:
+        if language == "en":
+            text = ("The source returned a video, not photos. Use Download Video." if "كفيديو" in str(exc)
+                    else "Could not retrieve the photos. Check that the post is public and try again.")
+        else:
+            text = str(exc)
+    except Exception as exc:
+        print(f"TikTok photo delivery failed ({type(exc).__name__}).", flush=True)
+        text = ("Could not download or send the photos. Please try again." if language == "en"
+                else "تعذر تنزيل الصور أو إرسالها الآن. حاول مرة أخرى.")
+    finally:
+        if key is not None:
+            _TIKTOK_DOWNLOAD_ACTIVE.discard(key)
+    if sent_count:
+        text += (f" {sent_count} photo(s) were already sent." if language == "en"
+                 else f" أُرسلت {sent_count} صورة قبل التوقف.")
+    if status:
+        await bot.edit_message_text(chat_id=chat_id, message_id=status.message_id, text=f"❌ {text}")
+    else:
+        await bot.reply_to(message, f"❌ {text}")
+    return False
 
 
 @bot.message_handler(commands=["start", "help"])
@@ -2845,18 +3015,40 @@ async def language_callback(call):
     )
 
 
-# ===== أزرار تحميل الصور والستوري (غير متاحة حاليًا) =====
+# ===== زر تحميل الستوري (غير متاح حاليًا) =====
 @bot.callback_query_handler(
-    func=lambda call: bool(call.data and call.data in {"download:photos", "download:stories"})
+    func=lambda call: bool(call.data and call.data == "download:stories")
 )
 async def unavailable_download_callback(call):
     language = _user_language(getattr(call, "from_user", None))
     text = (
-        "Photo and story downloads are not available yet. Use Download Video in the Download Section."
+        "Story downloads are not available yet."
         if language == "en"
-        else "تحميل الصور والستوري غير متاح حاليًا. استخدم زر تحميل الفيديو في قسم التحميل."
+        else "تحميل الستوري غير متاح حاليًا."
     )
     await bot.answer_callback_query(call.id, text=text, show_alert=True)
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data == "download:photos"))
+async def request_tiktok_photo_link(call):
+    await bot.answer_callback_query(call.id)
+    message = call.message
+    language = _user_language(getattr(call, "from_user", None))
+    user_id = getattr(getattr(call, "from_user", None), "id", None)
+    key = (message.chat.id, user_id) if user_id is not None else None
+    await bot.send_message(
+        chat_id=message.chat.id,
+        text=("Send a public TikTok photo post link to download."
+              if language == "en" else "أرسل رابط منشور صور TikTok العام للتحميل الآن."),
+        reply_markup=types.ForceReply(
+            selective=True,
+            input_field_placeholder="TikTok photo link" if language == "en" else "رابط صور TikTok",
+        ),
+        reply_to_message_id=message.message_id,
+    )
+    if key is not None:
+        _TIKTOK_DOWNLOAD_PENDING.pop(key, None)
+        _TIKTOK_PHOTO_PENDING[key] = time.monotonic() + TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS
 
 
 # ===== زر تحميل الفيديو: طلب رابط TikTok =====
@@ -2894,6 +3086,7 @@ async def request_tiktok_video_link(call):
     )
     key = (chat_id, user_id) if user_id is not None else None
     if key is not None:
+        _TIKTOK_PHOTO_PENDING.pop(key, None)
         _TIKTOK_DOWNLOAD_PENDING[key] = time.monotonic() + TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS
 
 
@@ -3413,6 +3606,21 @@ async def handle_username_message(message):
         return
 
     if await PRIVATE_SECTION.handle_message(message, raw_text):
+        return
+
+    pending_photo_key = _pending_tiktok_photo_key(message)
+    if pending_photo_key is not None:
+        photo_url = _extract_tiktok_photo_url(raw_text)
+        if photo_url:
+            _TIKTOK_PHOTO_PENDING.pop(pending_photo_key, None)
+            await _process_tiktok_photo_message(message, photo_url)
+        else:
+            language = _user_language(getattr(message, "from_user", None))
+            await bot.reply_to(
+                message,
+                "Send a valid TikTok photo post link." if language == "en"
+                else "أرسل رابط منشور صور TikTok صالحًا.",
+            )
         return
 
     pending_video_key = _pending_tiktok_download_key(message)
