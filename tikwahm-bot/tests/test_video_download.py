@@ -156,12 +156,15 @@ class TikTokVideoDownloadTests(unittest.TestCase):
             ["استئناف", "إلغاء"],
         )
 
-    def test_welcome_has_personalized_copy_and_reply_keyboard(self):
+    def test_welcome_has_personalized_copy_and_inline_keyboard(self):
         message = self.message()
         with patch.object(
+            bot, "_remove_legacy_reply_keyboard", new_callable=AsyncMock
+        ) as remove_keyboard, patch.object(
             bot.apihelper, "_make_request", return_value={"message_id": 202}
         ) as request:
             self.arun(bot.send_welcome(message))
+        remove_keyboard.assert_awaited_once_with(message.chat.id)
         self.assertEqual(request.call_args.args[1], "sendRichMessage")
         self.assertEqual(request.call_args.kwargs["method"], "post")
         params = request.call_args.kwargs["params"]
@@ -177,13 +180,15 @@ class TikTokVideoDownloadTests(unittest.TestCase):
             [],
         )
         reply_markup = json.loads(params["reply_markup"])
-        rows = reply_markup["keyboard"]
+        rows = reply_markup["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
             [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
         )
-        self.assertTrue(reply_markup["resize_keyboard"])
-        self.assertNotIn("inline_keyboard", reply_markup)
+        self.assertEqual(
+            [[button["callback_data"] for button in row] for row in rows],
+            [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
+        )
 
     def test_download_section_keeps_photos_stories_then_video_then_back(self):
         call = SimpleNamespace(
@@ -197,10 +202,34 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         ) as request:
             self.arun(bot.menu_section_callback(call))
         rich_message = json.loads(request.call_args.kwargs["params"]["rich_message"])
+        self.assertEqual(
+            rich_message["blocks"][0],
+            {
+                "type": "heading",
+                "text": {"type": "bold", "text": "مرحباً بك في قسم التحميل"},
+                "size": 3,
+            },
+        )
+        self.assertEqual(
+            rich_message["blocks"][1],
+            {
+                "type": "blockquote",
+                "blocks": [
+                    {
+                        "type": "paragraph",
+                        "text": "يمكنك من خلال هذا القسم تحميل محتوى تيك توك بكل سهولة وبشكل مجهول.",
+                    }
+                ],
+            },
+        )
         rows = [block["buttons"] for block in rich_message["blocks"] if block["type"] == "buttons"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
             [["تحميل صور", "تحميل الستوري"], ["تحميل الفيديو"], ["رجوع"]],
+        )
+        self.assertEqual(
+            [[button["callback_data"] for button in row] for row in rows],
+            [["download:photos", "download:stories"], ["download:video"], ["menu:home"]],
         )
 
     def test_english_language_button_updates_menu_copy(self):

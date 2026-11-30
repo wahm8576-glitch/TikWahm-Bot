@@ -2310,6 +2310,7 @@ async def send_welcome(message):
         message.chat.id,
         user,
         reply_to_message_id=getattr(message, "message_id", None),
+        clear_legacy_reply_keyboard=True,
     )
 
 
@@ -2518,20 +2519,16 @@ _LANGUAGE_COPY = {
 # ===== زر قسم التحميل: خيارات الصور والستوري والفيديو والرجوع =====
 _DOWNLOAD_COPY = {
     "ar": {
-        "text": (
-            "مرحباً بك في قسم التحميل\n\n"
-            "يمكنك من خلال هذا القسم تحميل محتوى تيك توك بكل سهولة وبشكل مجهول."
-        ),
+        "title": "مرحباً بك في قسم التحميل",
+        "description": "يمكنك من خلال هذا القسم تحميل محتوى تيك توك بكل سهولة وبشكل مجهول.",
         "photos": "تحميل صور",
         "stories": "تحميل الستوري",
         "video": "تحميل الفيديو",
         "back": "رجوع",
     },
     "en": {
-        "text": (
-            "Welcome to the Download Section\n\n"
-            "Use this section to download TikTok content easily and anonymously."
-        ),
+        "title": "Welcome to the Download Section",
+        "description": "Use this section to download TikTok content easily and anonymously.",
         "photos": "Download Photos",
         "stories": "Download Stories",
         "video": "Download Video",
@@ -2576,19 +2573,23 @@ def _welcome_rich_message(user, language):
     }
 
 
-def _welcome_reply_keyboard(language):
+def _welcome_inline_keyboard(language):
     language = language if language in _WELCOME_COPY else "ar"
     copy = _WELCOME_COPY[language]
-    keyboard = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
     # زر «القسم الخاص» يظهر منفردًا في صف.
-    keyboard.row(types.KeyboardButton(copy["private"]))
+    keyboard.row(types.InlineKeyboardButton(
+        copy["private"], callback_data="menu:private"
+    ))
     # زرا البحث والتنزيل يظهران جنبًا إلى جنب.
     keyboard.row(
-        types.KeyboardButton(copy["search"]),
-        types.KeyboardButton(copy["download"]),
+        types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
+        types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
     )
     # زر تغيير اللغة في صف مستقل أسفل القائمة.
-    keyboard.row(types.KeyboardButton(copy["change_language"]))
+    keyboard.row(types.InlineKeyboardButton(
+        copy["change_language"], callback_data="lang:choose"
+    ))
     return keyboard
 
 
@@ -2649,7 +2650,15 @@ def _download_rich_message(language):
     copy = _DOWNLOAD_COPY[language]
     return {
         "blocks": [
-            {"type": "paragraph", "text": copy["text"]},
+            {
+                "type": "heading",
+                "text": {"type": "bold", "text": copy["title"]},
+                "size": 3,
+            },
+            {
+                "type": "blockquote",
+                "blocks": [{"type": "paragraph", "text": copy["description"]}],
+            },
             _rich_buttons_block(
                 _rich_button(copy["photos"], "download:photos"),
                 _rich_button(copy["stories"], "download:stories"),
@@ -2686,13 +2695,16 @@ async def _send_welcome_menu(
     user,
     reply_to_message_id=None,
     language=None,
+    clear_legacy_reply_keyboard=False,
 ):
     language = language or _user_language(user)
+    if clear_legacy_reply_keyboard:
+        await _remove_legacy_reply_keyboard(chat_id)
     await _send_rich_menu(
         chat_id,
         _welcome_rich_message(user, language),
         reply_to_message_id=reply_to_message_id,
-        reply_markup=_welcome_reply_keyboard(language),
+        reply_markup=_welcome_inline_keyboard(language),
     )
 
 
