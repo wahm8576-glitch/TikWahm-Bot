@@ -5,6 +5,7 @@ process. This module never persists, prints, or returns raw cookie values.
 """
 
 import json
+import os
 import re
 from urllib.parse import quote
 
@@ -14,6 +15,8 @@ import requests
 TIKTOK_BASE_URL = "https://www.tiktok.com"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_VIDEO_ID_LENGTH = 25
+TIKTOK_REPOST_DELETE_ACTION_TYPE_ENV = "TIKTOK_REPOST_DELETE_ACTION_TYPE"
+TIKTOK_REPOST_DELETE_SUCCESS_MARKER_ENV = "TIKTOK_REPOST_DELETE_SUCCESS_MARKER"
 ALLOWED_COOKIE_NAMES = frozenset(
     {
         "sessionid",
@@ -362,20 +365,53 @@ class TikTokManager:
             or not re.fullmatch(r"\d{10,25}", video_id)
         ):
             return False, "invalid_request"
+        request_headers = None
+        action_type = ""
+        success_marker = ""
         if mode == "likes":
             path = "/api/commit/item/digg/"
             params = {"aid": "1988", "aweme_id": video_id, "type": "0"}
             payload = {"aweme_id": video_id, "type": "0", "aid": "1988"}
         else:
-            path = "/api/repost/delete/"
-            params = {"aid": "1988", "item_id": video_id}
-            payload = {"item_id": video_id, "aweme_id": video_id, "aid": "1988"}
+            action_type = os.environ.get(
+                TIKTOK_REPOST_DELETE_ACTION_TYPE_ENV, ""
+            ).strip()
+            success_marker = os.environ.get(
+                TIKTOK_REPOST_DELETE_SUCCESS_MARKER_ENV, ""
+            ).strip()
+            if action_type and not re.fullmatch(r"\d{1,4}", action_type):
+                return False, "invalid_configuration"
+            if action_type:
+                # Repost Remover's direct route; its action_type and optional
+                # response marker must come from runtime configuration.
+                path = "/tiktok/v1/upvote/delete"
+                params = {
+                    "aid": "1988",
+                    "app_name": "tiktok_web",
+                    "device_platform": "web_pc",
+                    "item_id": video_id,
+                    "action_type": action_type,
+                }
+                payload = None
+                request_headers = {
+                    "Accept": "*/*",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }
+            else:
+                # Keep current behavior until the required runtime action_type
+                # is available; never guess a value for a real account.
+                path = "/api/repost/delete/"
+                params = {"aid": "1988", "item_id": video_id}
+                payload = {"item_id": video_id, "aweme_id": video_id, "aid": "1988"}
         try:
             response = self.session.post(
                 f"{TIKTOK_BASE_URL}{path}",
-                params=params,
-                data=payload,
-                timeout=10,
+                **{
+                    "params": params,
+                    "timeout": 10,
+                    **({"data": payload} if payload is not None else {}),
+                    **({"headers": request_headers} if request_headers else {}),
+                },
             )
         except requests.Timeout:
             return False, "timeout"
@@ -392,6 +428,16 @@ class TikTokManager:
             return False, "request_failed"
         if http_status != 200:
             return False, f"http_{http_status}"
+
+        response_text = getattr(response, "text", "")
+        if (
+            mode == "reposts"
+            and action_type
+            and success_marker
+            and isinstance(response_text, str)
+            and success_marker in response_text
+        ):
+            return True, ""
 
         result = self._response_json(response)
         if not result:

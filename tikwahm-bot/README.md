@@ -11,6 +11,10 @@
 
 بديلًا عن المتغير، يمكن وضع البروكسي في Secret File باسم `proxy_pool.txt` واستخدام `TIKWAHM_PROXY_LIST_FILE=/etc/secrets/proxy_pool.txt`. إذا وُجد المتغير Base64 فله الأولوية على الملف.
 
+## إزالة إعادة النشر عبر نقطة TikTok البديلة (اختياري)
+
+يمكن تفعيل المسار المباشر `/tiktok/v1/upvote/delete` بضبط `TIKTOK_REPOST_DELETE_ACTION_TYPE` على القيمة الرقمية الموثقة من إعداد التشغيل المطابق. يمكن ضبط `TIKTOK_REPOST_DELETE_SUCCESS_MARKER` إذا كانت استجابة TikTok تعتمد على علامة نصية مخصصة. لا تخمّن أيًا من القيم؛ إذا لم تُضبط قيمة `action_type` يبقى المسار الحالي `/api/repost/delete/` هو المستخدم. لا يخزن البوت رابطًا موقّعًا من WebView، لذلك لا يفعّل مسار إعادة المحاولة المعتمد على ذلك الرابط.
+
 ## حفظ دائم عبر Firebase (اختياري)
 
 يمكن حفظ لوحة البروكسيات في **Cloud Firestore** بدل الاعتماد على قرص Render المؤقت:

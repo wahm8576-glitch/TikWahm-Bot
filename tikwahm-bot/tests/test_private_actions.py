@@ -207,7 +207,9 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         fake_http = FakeHttpSession(
             FakeResponse({"status_code": 12345, "status_msg": "synthetic 非ASCII rejection"})
         )
-        with patch("private_actions.requests.Session", return_value=fake_http):
+        with patch.dict(os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": ""}), patch(
+            "private_actions.requests.Session", return_value=fake_http
+        ):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
         self.assertFalse(success)
@@ -215,9 +217,73 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertNotIn("非ASCII", reason)
         self.assertIn("/api/repost/delete/", fake_http.post_calls[0][0])
 
+    def test_repost_delete_uses_configured_direct_endpoint(self):
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "message": "success"}))
+        config = {
+            "TIKTOK_REPOST_DELETE_ACTION_TYPE": "731",
+            "TIKTOK_REPOST_DELETE_SUCCESS_MARKER": "",
+        }
+        with patch.dict(os.environ, config), patch(
+            "private_actions.requests.Session", return_value=fake_http
+        ):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            success, reason = manager.remove_video("1234567890123456789", "reposts")
+
+        self.assertTrue(success)
+        self.assertEqual(reason, "")
+        self.assertEqual(len(fake_http.post_calls), 1)
+        url, kwargs = fake_http.post_calls[0]
+        self.assertTrue(url.endswith("/tiktok/v1/upvote/delete"))
+        self.assertEqual(
+            kwargs["params"],
+            {
+                "aid": "1988",
+                "app_name": "tiktok_web",
+                "device_platform": "web_pc",
+                "item_id": "1234567890123456789",
+                "action_type": "731",
+            },
+        )
+        self.assertNotIn("data", kwargs)
+        self.assertEqual(
+            kwargs["headers"]["Content-Type"], "application/x-www-form-urlencoded"
+        )
+
+    def test_repost_delete_accepts_only_a_configured_success_marker(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(None, text='{"marker":"synthetic-delete-confirmed"}')
+        )
+        fake_http.response.json = MagicMock(side_effect=ValueError("not-json"))
+        config = {
+            "TIKTOK_REPOST_DELETE_ACTION_TYPE": "731",
+            "TIKTOK_REPOST_DELETE_SUCCESS_MARKER": "synthetic-delete-confirmed",
+        }
+        with patch.dict(os.environ, config), patch(
+            "private_actions.requests.Session", return_value=fake_http
+        ):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            success, reason = manager.remove_video("1234567890123456789", "reposts")
+
+        self.assertTrue(success)
+        self.assertEqual(reason, "")
+
+    def test_invalid_repost_action_type_fails_closed_without_request(self):
+        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "message": "success"}))
+        with patch.dict(
+            os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": "731&item_id=wrong"}
+        ), patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            success, reason = manager.remove_video("1234567890123456789", "reposts")
+
+        self.assertFalse(success)
+        self.assertEqual(reason, "invalid_configuration")
+        self.assertEqual(fake_http.post_calls, [])
+
     def test_non_success_http_status_is_reported_without_body(self):
         fake_http = FakeHttpSession(FakeResponse({}, status_code=403))
-        with patch("private_actions.requests.Session", return_value=fake_http):
+        with patch.dict(os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": ""}), patch(
+            "private_actions.requests.Session", return_value=fake_http
+        ):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
         self.assertFalse(success)
