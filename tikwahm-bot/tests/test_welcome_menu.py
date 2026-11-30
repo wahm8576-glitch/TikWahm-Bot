@@ -43,31 +43,31 @@ class WelcomeMenuTests(unittest.TestCase):
         ]
 
         self.assertEqual(
-            paragraphs[0], "• مرحباً وهم 👋 في بوت معلومات تيك توك"
+            paragraphs[0], "• مرحباً ~ وهم 👋 في بوت معلومات تيك توك"
         )
-        self.assertIn("مجموعة قوية من أدوات TikTok", paragraphs[1])
+        self.assertIn("❝ بوت متقدم يوفر مجموعة قوية من أدوات TikTok", paragraphs[1])
         self.assertEqual(paragraphs[2], "أرسل يوزر أو رابط مقطع.")
+        self.assertEqual(paragraphs[3], "❝ يمكنك استخدام الأقسام من الأزرار بالأسفل. ❞")
         self.assertEqual(self.button_rows(message), [])
-        keyboard = bot._welcome_inline_keyboard("ar")
-        rows = keyboard.to_dict()["inline_keyboard"]
+        keyboard = bot._welcome_reply_keyboard("ar")
+        keyboard_payload = json.loads(keyboard.to_json())
+        rows = keyboard_payload["keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
             [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
         )
-        self.assertEqual(
-            [[button["callback_data"] for button in row] for row in rows],
-            [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
-        )
+        self.assertTrue(keyboard_payload["resize_keyboard"])
+        self.assertNotIn("one_time_keyboard", keyboard_payload)
         self.assertEqual(bot._welcome_button_action("قسم البحث 🪐", "ar"), "search")
         self.assertEqual(bot._welcome_button_action("قسم التحميل ⬇️", "ar"), "download")
         self.assertEqual(bot._welcome_button_action("تغيير اللغة 🌐", "ar"), "change_language")
         self.assertEqual(bot._welcome_button_action("قسم البحث", "ar"), "search")
         self.assertIsNone(bot._welcome_button_action("تحميل الفيديو", "ar"))
 
-    def test_english_inline_keyboard_preserves_layout_and_button_actions(self):
-        keyboard = bot._welcome_inline_keyboard("en")
+    def test_english_reply_keyboard_preserves_layout_and_button_actions(self):
+        keyboard = bot._welcome_reply_keyboard("en")
         self.assertEqual(
-            [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
+            [[button["text"] for button in row] for row in json.loads(keyboard.to_json())["keyboard"]],
             [["Private Section 🔐"], ["Search Section 🪐", "Download Section ⬇️"], ["Change language 🌐"]],
         )
         self.assertEqual(
@@ -97,7 +97,7 @@ class WelcomeMenuTests(unittest.TestCase):
             202, user, "search", reply_to_message_id=303
         )
 
-    def test_welcome_sender_attaches_inline_keyboard_as_reply_markup(self):
+    def test_welcome_sender_attaches_reply_keyboard_below_message(self):
         user = SimpleNamespace(id=101, first_name="وهم", language_code="ar")
         with patch.object(bot, "_send_rich_menu", new_callable=AsyncMock) as send_menu:
             self.arun(bot._send_welcome_menu(202, user, reply_to_message_id=303))
@@ -106,13 +106,14 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertEqual(send_menu.await_args.args[0], 202)
         self.assertEqual(send_menu.await_args.kwargs["reply_to_message_id"], 303)
         keyboard = send_menu.await_args.kwargs["reply_markup"]
+        self.assertIsInstance(keyboard, bot.types.ReplyKeyboardMarkup)
         self.assertEqual(
-            [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
+            [[button["text"] for button in row] for row in json.loads(keyboard.to_json())["keyboard"]],
             [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
         )
 
-    def test_rich_sender_serializes_inline_keyboard_separately(self):
-        keyboard = bot._welcome_inline_keyboard("ar")
+    def test_rich_sender_serializes_reply_keyboard_separately(self):
+        keyboard = bot._welcome_reply_keyboard("ar")
         with patch.object(bot.apihelper, "_make_request") as make_request:
             self.arun(
                 bot._send_rich_menu(
@@ -127,25 +128,24 @@ class WelcomeMenuTests(unittest.TestCase):
             json.loads(params["reply_markup"]),
             json.loads(keyboard.to_json()),
         )
-        self.assertIn("inline_keyboard", json.loads(params["reply_markup"]))
-        self.assertNotIn("keyboard", json.loads(params["reply_markup"]))
+        self.assertIn("keyboard", json.loads(params["reply_markup"]))
+        self.assertNotIn("inline_keyboard", json.loads(params["reply_markup"]))
         self.assertNotIn("buttons", json.loads(params["rich_message"])["blocks"][0])
 
-    def test_start_removes_legacy_reply_keyboard_before_welcome(self):
+    def test_start_sends_reply_keyboard_without_clearing_it(self):
         message = SimpleNamespace(
             from_user=SimpleNamespace(id=101, first_name="وهم", language_code="ar"),
             chat=SimpleNamespace(id=202),
             message_id=303,
         )
         with patch.object(
-            bot, "_remove_legacy_reply_keyboard", new_callable=AsyncMock
-        ) as remove_keyboard, patch.object(
             bot, "_send_rich_menu", new_callable=AsyncMock
         ) as send_menu:
             self.arun(bot.send_welcome(message))
 
-        remove_keyboard.assert_awaited_once_with(202)
-        self.assertIn("inline_keyboard", send_menu.await_args.kwargs["reply_markup"].to_dict())
+        keyboard = send_menu.await_args.kwargs["reply_markup"]
+        self.assertIsInstance(keyboard, bot.types.ReplyKeyboardMarkup)
+        self.assertIn("keyboard", json.loads(keyboard.to_json()))
 
     def test_legacy_keyboard_cleanup_deletes_its_invisible_message(self):
         cleanup_message = SimpleNamespace(message_id=404)

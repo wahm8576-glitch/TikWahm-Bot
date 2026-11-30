@@ -2310,7 +2310,6 @@ async def send_welcome(message):
         message.chat.id,
         user,
         reply_to_message_id=getattr(message, "message_id", None),
-        clear_legacy_reply_keyboard=True,
     )
 
 
@@ -2469,30 +2468,30 @@ _USER_LANGUAGE_OVERRIDES = {}
 # ===== القائمة الرئيسية: نصوص أزرار القسم الخاص والبحث والتنزيل واللغة =====
 _WELCOME_COPY = {
     "ar": {
-        "greeting": "• مرحباً {name} 👋 في بوت معلومات تيك توك",
+        "greeting": "• مرحباً ~ {name} 👋 في بوت معلومات تيك توك",
         "description": (
-            "بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
+            "❝ بوت متقدم يوفر مجموعة قوية من أدوات TikTok، ويتيح لك استخراج المعلومات العامة "
             "والمتقدمة للحسابات، وتحميل الفيديوهات والصور والستوري والموسيقى، واستخدام أدوات "
             "إدارة الحساب، إضافة إلى خدمات التفاعل مثل زيادة المشاهدات والمتابعين والإعجابات، "
-            "مع نظام بحث متكامل عبر اليوزر أو الرقم أو البريد أو الـ ID."
+            "مع نظام بحث متكامل عبر اليوزر أو الرقم أو البريد أو الـ ID. ❞"
         ),
         "send": "أرسل يوزر أو رابط مقطع.",
-        "sections": "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
+        "sections": "❝ يمكنك استخدام الأقسام من الأزرار بالأسفل. ❞",
         "private": "القسم الخاص 🔐",
         "search": "قسم البحث 🪐",
         "download": "قسم التحميل ⬇️",
         "change_language": "تغيير اللغة 🌐",
     },
     "en": {
-        "greeting": "• Welcome {name} 👋 to the TikTok Info Bot",
+        "greeting": "• Welcome ~ {name} 👋 to the TikTok Info Bot",
         "description": (
-            "An advanced bot with a powerful set of TikTok tools. Get public and advanced "
+            "❝ An advanced bot with a powerful set of TikTok tools. Get public and advanced "
             "account information, download videos, photos, stories, and music, use account "
             "management tools, and access engagement services such as increasing views, "
-            "followers, and likes—with integrated search by username, phone number, email, or ID."
+            "followers, and likes—with integrated search by username, phone number, email, or ID. ❞"
         ),
         "send": "Send a username or a video link.",
-        "sections": "Use the sections from the buttons below.",
+        "sections": "❝ Use the sections from the buttons below. ❞",
         "private": "Private Section 🔐",
         "search": "Search Section 🪐",
         "download": "Download Section ⬇️",
@@ -2577,23 +2576,19 @@ def _welcome_rich_message(user, language):
     }
 
 
-def _welcome_inline_keyboard(language):
+def _welcome_reply_keyboard(language):
     language = language if language in _WELCOME_COPY else "ar"
     copy = _WELCOME_COPY[language]
-    keyboard = types.InlineKeyboardMarkup(row_width=2)
+    keyboard = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
     # زر «القسم الخاص» يظهر منفردًا في صف.
-    keyboard.row(types.InlineKeyboardButton(
-        copy["private"], callback_data="menu:private"
-    ))
+    keyboard.row(types.KeyboardButton(copy["private"]))
     # زرا البحث والتنزيل يظهران جنبًا إلى جنب.
     keyboard.row(
-        types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
-        types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
+        types.KeyboardButton(copy["search"]),
+        types.KeyboardButton(copy["download"]),
     )
     # زر تغيير اللغة في صف مستقل أسفل القائمة.
-    keyboard.row(types.InlineKeyboardButton(
-        copy["change_language"], callback_data="lang:choose"
-    ))
+    keyboard.row(types.KeyboardButton(copy["change_language"]))
     return keyboard
 
 
@@ -2691,16 +2686,13 @@ async def _send_welcome_menu(
     user,
     reply_to_message_id=None,
     language=None,
-    clear_legacy_reply_keyboard=False,
 ):
     language = language or _user_language(user)
-    if clear_legacy_reply_keyboard:
-        await _remove_legacy_reply_keyboard(chat_id)
     await _send_rich_menu(
         chat_id,
         _welcome_rich_message(user, language),
         reply_to_message_id=reply_to_message_id,
-        reply_markup=_welcome_inline_keyboard(language),
+        reply_markup=_welcome_reply_keyboard(language),
     )
 
 
