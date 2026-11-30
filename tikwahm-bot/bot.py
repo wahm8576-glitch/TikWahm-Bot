@@ -2659,15 +2659,30 @@ def _download_rich_message(language):
                 "type": "blockquote",
                 "blocks": [{"type": "paragraph", "text": copy["description"]}],
             },
-            _rich_buttons_block(
-                _rich_button(copy["photos"], "download:photos"),
-                _rich_button(copy["stories"], "download:stories"),
-            ),
-            _rich_buttons_block(_rich_button(copy["video"], "download:video")),
-            _rich_buttons_block(_rich_button(copy["back"], "menu:home")),
         ],
         "is_rtl": language == "ar",
     }
+
+
+def _download_inline_keyboard(language):
+    language = language if language in _DOWNLOAD_COPY else "ar"
+    copy = _DOWNLOAD_COPY[language]
+    keyboard = types.InlineKeyboardMarkup(row_width=2)
+    # Inline keyboard columns follow physical order; reverse Arabic so photos stay on the right.
+    first_row = (
+        ((copy["stories"], "download:stories"), (copy["photos"], "download:photos"))
+        if language == "ar"
+        else ((copy["photos"], "download:photos"), (copy["stories"], "download:stories"))
+    )
+    keyboard.row(
+        *(
+            types.InlineKeyboardButton(label, callback_data=callback_data)
+            for label, callback_data in first_row
+        )
+    )
+    keyboard.row(types.InlineKeyboardButton(copy["video"], callback_data="download:video"))
+    keyboard.row(types.InlineKeyboardButton(copy["back"], callback_data="menu:home"))
+    return keyboard
 
 
 async def _send_rich_menu(
@@ -2736,6 +2751,7 @@ async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
             chat_id,
             _download_rich_message(language),
             reply_to_message_id=reply_to_message_id,
+            reply_markup=_download_inline_keyboard(language),
         )
         return
 
@@ -2845,10 +2861,12 @@ async def request_tiktok_video_link(call):
     await bot.answer_callback_query(call.id)
     message = call.message
     if (call.data or "") == "video:download":
+        language = _user_language(getattr(call, "from_user", None))
         await _send_rich_menu(
             message.chat.id,
-            _download_rich_message(_user_language(getattr(call, "from_user", None))),
+            _download_rich_message(language),
             reply_to_message_id=getattr(message, "message_id", None),
+            reply_markup=_download_inline_keyboard(language),
         )
         return
     chat_id = message.chat.id

@@ -213,11 +213,12 @@ class WelcomeMenuTests(unittest.TestCase):
         ]
         download_callbacks = [
             button["callback_data"]
-            for row in self.button_rows(download)
+            for row in bot._download_inline_keyboard("ar").to_dict()["inline_keyboard"]
             for button in row
         ]
         self.assertNotIn("download:video", home_callbacks)
         self.assertIn("download:video", download_callbacks)
+        self.assertEqual(self.button_rows(download), [])
 
 
 if __name__ == "__main__":

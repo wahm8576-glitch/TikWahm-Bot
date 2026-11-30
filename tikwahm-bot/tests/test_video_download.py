@@ -190,7 +190,7 @@ class TikTokVideoDownloadTests(unittest.TestCase):
             [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
         )
 
-    def test_download_section_keeps_photos_stories_then_video_then_back(self):
+    def test_download_section_uses_inline_keyboard_with_reference_layout(self):
         call = SimpleNamespace(
             id="callback-download",
             data="menu:download",
@@ -201,7 +201,9 @@ class TikTokVideoDownloadTests(unittest.TestCase):
             bot.apihelper, "_make_request", return_value={"message_id": 303}
         ) as request:
             self.arun(bot.menu_section_callback(call))
-        rich_message = json.loads(request.call_args.kwargs["params"]["rich_message"])
+        params = request.call_args.kwargs["params"]
+        self.assertEqual(json.loads(params["reply_parameters"]), {"message_id": 202})
+        rich_message = json.loads(params["rich_message"])
         self.assertEqual(
             rich_message["blocks"][0],
             {
@@ -222,14 +224,48 @@ class TikTokVideoDownloadTests(unittest.TestCase):
                 ],
             },
         )
-        rows = [block["buttons"] for block in rich_message["blocks"] if block["type"] == "buttons"]
+        self.assertEqual(
+            [block["type"] for block in rich_message["blocks"]],
+            ["heading", "blockquote"],
+        )
+        rows = json.loads(params["reply_markup"])["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["تحميل صور", "تحميل الستوري"], ["تحميل الفيديو"], ["رجوع"]],
+            [["تحميل الستوري", "تحميل صور"], ["تحميل الفيديو"], ["رجوع"]],
         )
         self.assertEqual(
             [[button["callback_data"] for button in row] for row in rows],
-            [["download:photos", "download:stories"], ["download:video"], ["menu:home"]],
+            [["download:stories", "download:photos"], ["download:video"], ["menu:home"]],
+        )
+        english_rows = bot._download_inline_keyboard("en").to_dict()["inline_keyboard"]
+        self.assertEqual(
+            [[button["text"] for button in row] for row in english_rows],
+            [["Download Photos", "Download Stories"], ["Download Video"], ["Back"]],
+        )
+
+    def test_legacy_video_download_callback_also_attaches_inline_keyboard(self):
+        call = SimpleNamespace(
+            id="callback-legacy-download",
+            data="video:download",
+            from_user=SimpleNamespace(id=505, language_code="ar"),
+            message=SimpleNamespace(message_id=202, chat=SimpleNamespace(id=505, type="private")),
+        )
+        with patch.object(bot.bot, "answer_callback_query", new_callable=AsyncMock), patch.object(
+            bot.apihelper, "_make_request", return_value={"message_id": 303}
+        ) as request:
+            self.arun(bot.request_tiktok_video_link(call))
+
+        params = request.call_args.kwargs["params"]
+        self.assertEqual(json.loads(params["reply_parameters"]), {"message_id": 202})
+        self.assertEqual(
+            [[button["callback_data"] for button in row]
+             for row in json.loads(params["reply_markup"])["inline_keyboard"]],
+            [["download:stories", "download:photos"], ["download:video"], ["menu:home"]],
+        )
+        rich_message = json.loads(params["rich_message"])
+        self.assertEqual(
+            [block["type"] for block in rich_message["blocks"]],
+            ["heading", "blockquote"],
         )
 
     def test_english_language_button_updates_menu_copy(self):
