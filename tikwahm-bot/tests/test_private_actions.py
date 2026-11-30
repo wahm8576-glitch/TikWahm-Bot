@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import requests
+
 os.environ.setdefault("BOT_TOKEN", "123456:unit-test-token-not-for-network-use")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -469,6 +471,104 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         params = fake_http.get_calls[0][1]["params"]
         self.assertNotIn("secUid", params)
         self.assertEqual(params["user_id"], "12345")
+
+    def test_success_json_without_list_is_list_unavailable_and_logs_shape_only(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "status_code": 0,
+                    "status_msg": "private-message-must-not-be-logged",
+                    "cursor": 0,
+                    "hasMore": False,
+                    "private_account_id": "private-id-must-not-be-logged",
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            with self.assertLogs("private_actions", level="INFO") as captured:
+                result = manager.fetch_videos(
+                    "private-user-id", "reposts", sec_uid="synthetic-sec-uid"
+                )
+
+        self.assertEqual(result["error"], "list_unavailable")
+        output = "\n".join(captured.output)
+        self.assertIn("api_code=0", output)
+        self.assertIn("list_count=none", output)
+        self.assertNotIn("private-message-must-not-be-logged", output)
+        self.assertNotIn("private-id-must-not-be-logged", output)
+        self.assertNotIn("private-user-id", output)
+        self.assertNotIn("synthetic-sec-uid", output)
+
+    def test_empty_json_object_is_not_misreported_as_request_failed(self):
+        fake_http = FakeHttpSession(FakeResponse({}))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            result = TikTokManager({"sessionid": "synthetic-session-value"}).fetch_videos(
+                "12345", "reposts"
+            )
+        self.assertEqual(result["error"], "list_unavailable")
+
+    def test_non_json_200_response_is_invalid_response_without_body_logging(self):
+        response = FakeResponse(None, status_code=200, text="cookie=private-sentinel")
+        response.json = MagicMock(side_effect=ValueError("private-body-sentinel"))
+        fake_http = FakeHttpSession(response)
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            with self.assertLogs("private_actions", level="WARNING") as captured:
+                result = manager.fetch_videos("12345", "reposts")
+
+        self.assertEqual(result["error"], "invalid_response")
+        output = "\n".join(captured.output)
+        self.assertIn("invalid_json_or_non_object", output)
+        self.assertNotIn("private-sentinel", output)
+
+    def test_http_error_is_classified_without_response_body_logging(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {"private": "private-body-sentinel"},
+                status_code=429,
+                text="private-body-sentinel",
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            with self.assertLogs("private_actions", level="WARNING") as captured:
+                result = manager.fetch_videos("12345", "reposts")
+
+        self.assertEqual(result["error"], "http_429")
+        output = "\n".join(captured.output)
+        self.assertIn("http=429", output)
+        self.assertNotIn("private-body-sentinel", output)
+
+    def test_timeout_and_connection_errors_log_only_safe_exception_class(self):
+        for error, expected in (
+            (requests.Timeout("private-cookie-sentinel"), "timeout"),
+            (requests.ConnectionError("private-cookie-sentinel"), "network_error"),
+        ):
+            with self.subTest(expected=expected):
+                fake_http = FakeHttpSession()
+                fake_http.get = MagicMock(side_effect=error)
+                with patch("private_actions.requests.Session", return_value=fake_http):
+                    manager = TikTokManager({"sessionid": "synthetic-session-value"})
+                    with self.assertLogs("private_actions", level="WARNING") as captured:
+                        result = manager.fetch_videos("12345", "reposts")
+                self.assertEqual(result["error"], expected)
+                output = "\n".join(captured.output)
+                self.assertIn("exception_type=ConnectionError", output) if expected == "network_error" else self.assertIn("reason=timeout", output)
+                self.assertNotIn("private-cookie-sentinel", output)
+
+    def test_unexpected_request_exception_logs_class_not_message(self):
+        fake_http = FakeHttpSession()
+        fake_http.get = MagicMock(side_effect=RuntimeError("private-secuid-sentinel"))
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager({"sessionid": "synthetic-session-value"})
+            with self.assertLogs("private_actions", level="WARNING") as captured:
+                result = manager.fetch_videos("12345", "reposts")
+
+        self.assertEqual(result["error"], "request_failed")
+        output = "\n".join(captured.output)
+        self.assertIn("exception_type=RuntimeError", output)
+        self.assertNotIn("private-secuid-sentinel", output)
 
     def test_untrusted_thumbnail_urls_are_discarded(self):
         for url in (

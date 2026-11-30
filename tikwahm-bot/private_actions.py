@@ -5,12 +5,14 @@ process. This module never persists, prints, or returns raw cookie values.
 """
 
 import json
+import logging
 import re
 from urllib.parse import quote, urlparse
 
 import requests
 
 
+LOGGER = logging.getLogger(__name__)
 TIKTOK_BASE_URL = "https://www.tiktok.com"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_VIDEO_ID_LENGTH = 25
@@ -510,7 +512,7 @@ class TikTokManager:
         if uid:
             params["user_id"] = str(uid)
         last_error = "request_failed"
-        for include_user_id in (True, False):
+        for attempt, include_user_id in enumerate((True, False), start=1):
             request_params = dict(params)
             if not include_user_id:
                 request_params.pop("user_id", None)
@@ -520,12 +522,104 @@ class TikTokManager:
                     params=request_params,
                     timeout=REQUEST_TIMEOUT_SECONDS,
                 )
-                payload = self._response_json(response)
+            except requests.Timeout:
+                last_error = "timeout"
+                LOGGER.warning(
+                    "TikTok repost-list GET failed (attempt=%d, reason=timeout)",
+                    attempt,
+                )
+                continue
+            except requests.RequestException as exc:
+                last_error = "network_error"
+                LOGGER.warning(
+                    "TikTok repost-list GET failed (attempt=%d, reason=network_error, exception_type=%s)",
+                    attempt,
+                    type(exc).__name__,
+                )
+                continue
+            except Exception as exc:
+                last_error = "request_failed"
+                LOGGER.warning(
+                    "TikTok repost-list GET failed (attempt=%d, reason=request_failed, exception_type=%s)",
+                    attempt,
+                    type(exc).__name__,
+                )
+                continue
+
+            try:
+                http_status = int(getattr(response, "status_code", 0))
+            except (TypeError, ValueError):
+                http_status = 0
+            headers = getattr(response, "headers", {})
+            try:
+                raw_content_type = headers.get("Content-Type", "")
             except Exception:
-                payload = None
-            if not payload:
+                raw_content_type = ""
+            content_kind = (
+                "json" if "json" in str(raw_content_type).casefold()
+                else "non_json" if raw_content_type
+                else "unknown"
+            )
+            if http_status != 200:
+                last_error = (
+                    f"http_{http_status}"
+                    if 100 <= http_status <= 599
+                    else "request_failed"
+                )
+                LOGGER.warning(
+                    "TikTok repost-list GET response (attempt=%d, http=%s, content_type=%s)",
+                    attempt,
+                    http_status if 100 <= http_status <= 599 else "invalid",
+                    content_kind,
+                )
+                continue
+
+            payload = self._response_json(response)
+            if payload is None:
+                last_error = "invalid_response"
+                LOGGER.warning(
+                    "TikTok repost-list GET response (attempt=%d, http=200, content_type=%s, shape=invalid_json_or_non_object)",
+                    attempt,
+                    content_kind,
+                )
                 continue
             code = payload.get("status_code")
+            if (isinstance(code, int) and not isinstance(code, bool) and code == 0) or code == "0":
+                safe_code = "0"
+            elif isinstance(code, int) and not isinstance(code, bool) and 0 <= code <= 99_999_999:
+                safe_code = str(code)
+            elif isinstance(code, str) and code.isascii() and code.isdecimal() and len(code) <= 8:
+                safe_code = code
+            else:
+                safe_code = "missing" if code is None else "other"
+            data = payload.get("data")
+            shape = [
+                f"top.{key}"
+                for key in ("status_code", "status_msg", "cursor", "hasMore", "has_more", "data")
+                if key in payload
+            ]
+            list_keys = ("itemList", "aweme_list", "item_list", "items")
+            list_lengths = []
+            for key in list_keys:
+                if isinstance(payload.get(key), list):
+                    shape.append(f"top.{key}")
+                    list_lengths.append(len(payload[key]))
+            if isinstance(data, dict):
+                for key in list_keys:
+                    if isinstance(data.get(key), list):
+                        shape.append(f"data.{key}")
+                        list_lengths.append(len(data[key]))
+            elif isinstance(data, list):
+                shape.append("data:list")
+                list_lengths.append(len(data))
+            LOGGER.info(
+                "TikTok repost-list GET response (attempt=%d, http=200, content_type=%s, api_code=%s, shape=%s, list_count=%s)",
+                attempt,
+                content_kind,
+                safe_code,
+                ",".join(shape) if shape else "none",
+                max(list_lengths) if list_lengths else "none",
+            )
             message = str(payload.get("status_msg") or payload.get("message") or "").lower()
             if code not in (0, "0", None) and message not in {"success", "ok"}:
                 code_text = str(code)
@@ -536,11 +630,9 @@ class TikTokManager:
                 )
                 continue
 
-            data = payload.get("data")
             containers = [payload]
             if isinstance(data, dict):
                 containers.append(data)
-            list_keys = ("itemList", "aweme_list", "item_list", "items")
             item_list = next(
                 (
                     candidate

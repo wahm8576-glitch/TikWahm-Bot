@@ -6,6 +6,7 @@ is used here.
 """
 
 import asyncio
+import logging
 import re
 import secrets
 import threading
@@ -14,6 +15,7 @@ import time
 from private_actions import TikTokManager, extract_video_ids_from_text, parse_auth_input
 
 
+LOGGER = logging.getLogger(__name__)
 SESSION_INPUT_TTL_SECONDS = 10 * 60
 PENDING_ACTION_TTL_SECONDS = 10 * 60
 SESSION_IDLE_TTL_SECONDS = 60 * 60
@@ -306,7 +308,11 @@ class PrivateSection:
                 manager,
                 session.get("info", {}),
             )
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning(
+                "Repost catalog wrapper failed (exception_type=%s)",
+                type(exc).__name__,
+            )
             result = {"videos": [], "error": "request_failed", "truncated": False}
         finally:
             self.repost_loads.discard(user_id)
