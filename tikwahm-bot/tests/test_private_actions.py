@@ -495,6 +495,7 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         output = "\n".join(captured.output)
         self.assertIn("api_code=0", output)
         self.assertIn("list_count=none", output)
+        self.assertIn("json_root_type=dict", output)
         self.assertNotIn("private-message-must-not-be-logged", output)
         self.assertNotIn("private-id-must-not-be-logged", output)
         self.assertNotIn("private-user-id", output)
@@ -519,8 +520,29 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
 
         self.assertEqual(result["error"], "invalid_response")
         output = "\n".join(captured.output)
-        self.assertIn("invalid_json_or_non_object", output)
+        self.assertIn("json_decode_exception_type=ValueError", output)
         self.assertNotIn("private-sentinel", output)
+        self.assertNotIn("private-body-sentinel", output)
+
+    def test_non_object_json_roots_log_only_safe_root_type(self):
+        cases = (
+            ([{"id": "private-video-id"}], "list"),
+            ("private-body-sentinel", "other"),
+            (None, "other"),
+        )
+        for payload, expected_root_type in cases:
+            with self.subTest(root_type=expected_root_type):
+                fake_http = FakeHttpSession(FakeResponse(payload))
+                with patch("private_actions.requests.Session", return_value=fake_http):
+                    manager = TikTokManager({"sessionid": "synthetic-session-value"})
+                    with self.assertLogs("private_actions", level="INFO") as captured:
+                        result = manager.fetch_videos("12345", "reposts")
+
+                self.assertEqual(result["error"], "invalid_response")
+                output = "\n".join(captured.output)
+                self.assertIn(f"json_root_type={expected_root_type}", output)
+                self.assertNotIn("private-video-id", output)
+                self.assertNotIn("private-body-sentinel", output)
 
     def test_http_error_is_classified_without_response_body_logging(self):
         fake_http = FakeHttpSession(

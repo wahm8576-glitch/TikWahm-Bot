@@ -574,15 +574,30 @@ class TikTokManager:
                 )
                 continue
 
-            payload = self._response_json(response)
-            if payload is None:
+            try:
+                decoded_payload = response.json()
+            except Exception as exc:
                 last_error = "invalid_response"
                 LOGGER.warning(
-                    "TikTok repost-list GET response (attempt=%d, http=200, content_type=%s, shape=invalid_json_or_non_object)",
+                    "TikTok repost-list GET JSON decode failed (attempt=%d, json_decode_exception_type=%s)",
                     attempt,
-                    content_kind,
+                    type(exc).__name__,
                 )
                 continue
+            root_type = (
+                "dict" if isinstance(decoded_payload, dict)
+                else "list" if isinstance(decoded_payload, list)
+                else "other"
+            )
+            LOGGER.info(
+                "TikTok repost-list GET JSON root (attempt=%d, json_root_type=%s)",
+                attempt,
+                root_type,
+            )
+            if not isinstance(decoded_payload, dict):
+                last_error = "invalid_response"
+                continue
+            payload = decoded_payload
             code = payload.get("status_code")
             if (isinstance(code, int) and not isinstance(code, bool) and code == 0) or code == "0":
                 safe_code = "0"
