@@ -128,6 +128,39 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertEqual(parsed["cookies"]["tt_csrf_token"], "synthetic-csrf")
         self.assertNotIn("theme", parsed["cookies"])
 
+    def test_full_tiktok_cookie_export_retains_all_supported_names(self):
+        names = (
+            "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt",
+            "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1", "tt_chain_token",
+            "tt_csrf_token", "msToken", "ttwid", "odin_tt", "d_ticket",
+            "cmpl_token", "g_state", "last_login_method", "multi_sids",
+            "perf_feed_cache", "s_v_web_id", "store-country-code",
+            "store-country-code-src", "store-country-sign", "store-idc",
+            "tiktok_webapp_theme", "tiktok_webapp_theme_source", "tt-target-idc",
+            "tt-target-idc-sign", "tt_session_tlb_tag",
+            "passport-sotl-auth-token-nonce_test-a",
+            "passport-sotl-auth-token-nonce_test-b",
+        )
+        header = "Cookie: " + "; ".join(
+            f"{name}=synthetic-value-{index}" for index, name in enumerate(names)
+        )
+        parsed = parse_auth_input(header)
+        self.assertEqual(set(parsed["cookies"]), set(names))
+        self.assertEqual(parsed["count"], len(names))
+
+    def test_manager_attaches_cookie_export_nonce_and_site_cookies(self):
+        fake_http = FakeHttpSession()
+        parsed = parse_auth_input(
+            "Cookie: sessionid=synthetic-session-value; store-idc=synthetic-region; "
+            "passport-sotl-auth-token-nonce_test=synthetic-nonce"
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            manager = TikTokManager(parsed["cookies"])
+        self.assertIn("sessionid", fake_http.cookies.values)
+        self.assertIn("store-idc", fake_http.cookies.values)
+        self.assertIn("passport-sotl-auth-token-nonce_test", fake_http.cookies.values)
+        manager.close()
+
     def test_labeled_session_id_and_case_varied_json_export_are_supported(self):
         labeled = parse_auth_input("Session ID: labeled-session-123456")
         self.assertEqual(labeled["cookies"]["sessionid"], "labeled-session-123456")
@@ -207,25 +240,21 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         fake_http = FakeHttpSession(
             FakeResponse({"status_code": 12345, "status_msg": "synthetic 非ASCII rejection"})
         )
-        with patch.dict(os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": ""}), patch(
-            "private_actions.requests.Session", return_value=fake_http
-        ):
+        with patch("private_actions.requests.Session", return_value=fake_http):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
         self.assertFalse(success)
         self.assertEqual(reason, "api_code_12345")
         self.assertNotIn("非ASCII", reason)
-        self.assertIn("/api/repost/delete/", fake_http.post_calls[0][0])
+        self.assertIn("/tiktok/v1/upvote/delete", fake_http.post_calls[0][0])
 
-    def test_repost_delete_uses_configured_direct_endpoint(self):
-        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "message": "success"}))
-        config = {
-            "TIKTOK_REPOST_DELETE_ACTION_TYPE": "731",
-            "TIKTOK_REPOST_DELETE_SUCCESS_MARKER": "",
-        }
-        with patch.dict(os.environ, config), patch(
-            "private_actions.requests.Session", return_value=fake_http
-        ):
+    def test_repost_delete_uses_verified_single_item_request_without_action_type(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {"status_code": 0, "status_msg": "", "delete_result": 1, "extra": {}}
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
 
@@ -234,56 +263,22 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertEqual(len(fake_http.post_calls), 1)
         url, kwargs = fake_http.post_calls[0]
         self.assertTrue(url.endswith("/tiktok/v1/upvote/delete"))
-        self.assertEqual(
-            kwargs["params"],
-            {
-                "aid": "1988",
-                "app_name": "tiktok_web",
-                "device_platform": "web_pc",
-                "item_id": "1234567890123456789",
-                "action_type": "731",
-            },
-        )
-        self.assertNotIn("data", kwargs)
-        self.assertEqual(
-            kwargs["headers"]["Content-Type"], "application/x-www-form-urlencoded"
-        )
+        self.assertEqual(kwargs["params"], {"aid": "1988", "item_id": "1234567890123456789"})
+        self.assertEqual(kwargs["data"], "")
+        self.assertEqual(kwargs["headers"]["Content-Type"], "application/x-www-form-urlencoded")
 
-    def test_repost_delete_accepts_only_a_configured_success_marker(self):
-        fake_http = FakeHttpSession(
-            FakeResponse(None, text='{"marker":"synthetic-delete-confirmed"}')
-        )
-        fake_http.response.json = MagicMock(side_effect=ValueError("not-json"))
-        config = {
-            "TIKTOK_REPOST_DELETE_ACTION_TYPE": "731",
-            "TIKTOK_REPOST_DELETE_SUCCESS_MARKER": "synthetic-delete-confirmed",
-        }
-        with patch.dict(os.environ, config), patch(
-            "private_actions.requests.Session", return_value=fake_http
-        ):
-            manager = TikTokManager({"sessionid": "synthetic-session-value"})
-            success, reason = manager.remove_video("1234567890123456789", "reposts")
-
-        self.assertTrue(success)
-        self.assertEqual(reason, "")
-
-    def test_invalid_repost_action_type_fails_closed_without_request(self):
-        fake_http = FakeHttpSession(FakeResponse({"status_code": 0, "message": "success"}))
-        with patch.dict(
-            os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": "731&item_id=wrong"}
-        ), patch("private_actions.requests.Session", return_value=fake_http):
+    def test_repost_delete_empty_response_is_not_reported_as_success(self):
+        fake_http = FakeHttpSession(FakeResponse({}))
+        with patch("private_actions.requests.Session", return_value=fake_http):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
 
         self.assertFalse(success)
-        self.assertEqual(reason, "invalid_configuration")
-        self.assertEqual(fake_http.post_calls, [])
+        self.assertEqual(reason, "invalid_response")
 
     def test_non_success_http_status_is_reported_without_body(self):
         fake_http = FakeHttpSession(FakeResponse({}, status_code=403))
-        with patch.dict(os.environ, {"TIKTOK_REPOST_DELETE_ACTION_TYPE": ""}), patch(
-            "private_actions.requests.Session", return_value=fake_http
-        ):
+        with patch("private_actions.requests.Session", return_value=fake_http):
             manager = TikTokManager({"sessionid": "synthetic-session-value"})
             success, reason = manager.remove_video("1234567890123456789", "reposts")
         self.assertFalse(success)

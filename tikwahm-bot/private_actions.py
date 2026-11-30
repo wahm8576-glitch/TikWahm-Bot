@@ -5,7 +5,6 @@ process. This module never persists, prints, or returns raw cookie values.
 """
 
 import json
-import os
 import re
 from urllib.parse import quote
 
@@ -15,18 +14,41 @@ import requests
 TIKTOK_BASE_URL = "https://www.tiktok.com"
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_VIDEO_ID_LENGTH = 25
-TIKTOK_REPOST_DELETE_ACTION_TYPE_ENV = "TIKTOK_REPOST_DELETE_ACTION_TYPE"
-TIKTOK_REPOST_DELETE_SUCCESS_MARKER_ENV = "TIKTOK_REPOST_DELETE_SUCCESS_MARKER"
 ALLOWED_COOKIE_NAMES = frozenset(
     {
+        "cmpl_token",
         "sessionid",
         "sessionid_ss",
         "sid_tt",
+        "sid_guard",
+        "uid_tt",
+        "uid_tt_ss",
+        "sid_ucp_v1",
+        "ssid_ucp_v1",
+        "passport_auth_status",
+        "passport_auth_status_ss",
+        "passport_csrf_token",
+        "passport_csrf_token_default",
+        "tt_chain_token",
         "tt_csrf_token",
         "msToken",
         "ttwid",
         "odin_tt",
         "d_ticket",
+        "g_state",
+        "last_login_method",
+        "multi_sids",
+        "perf_feed_cache",
+        "s_v_web_id",
+        "store-country-code",
+        "store-country-code-src",
+        "store-country-sign",
+        "store-idc",
+        "tiktok_webapp_theme",
+        "tiktok_webapp_theme_source",
+        "tt-target-idc",
+        "tt-target-idc-sign",
+        "tt_session_tlb_tag",
     }
 )
 
@@ -38,7 +60,17 @@ COOKIE_NAME_MAP["session_key"] = "sessionid"
 def _canonical_cookie_name(name):
     if not isinstance(name, str):
         return ""
-    return COOKIE_NAME_MAP.get(name.strip().casefold(), "")
+    clean_name = name.strip()
+    canonical_name = COOKIE_NAME_MAP.get(clean_name.casefold())
+    if canonical_name:
+        return canonical_name
+    if re.fullmatch(
+        r"passport-sotl-auth-token-nonce_[A-Za-z0-9_-]{1,128}",
+        clean_name,
+        flags=re.IGNORECASE,
+    ):
+        return clean_name
+    return ""
 
 
 def _safe_cookie_value(value):
@@ -170,7 +202,7 @@ class TikTokManager:
             }
         )
         for name, value in cookies.items():
-            if name in ALLOWED_COOKIE_NAMES and _safe_cookie_value(value):
+            if _canonical_cookie_name(name) and _safe_cookie_value(value):
                 self.session.cookies.set(name, value, domain=".tiktok.com")
         csrf = cookies.get("tt_csrf_token")
         if csrf:
@@ -366,43 +398,18 @@ class TikTokManager:
         ):
             return False, "invalid_request"
         request_headers = None
-        action_type = ""
-        success_marker = ""
         if mode == "likes":
             path = "/api/commit/item/digg/"
             params = {"aid": "1988", "aweme_id": video_id, "type": "0"}
             payload = {"aweme_id": video_id, "type": "0", "aid": "1988"}
         else:
-            action_type = os.environ.get(
-                TIKTOK_REPOST_DELETE_ACTION_TYPE_ENV, ""
-            ).strip()
-            success_marker = os.environ.get(
-                TIKTOK_REPOST_DELETE_SUCCESS_MARKER_ENV, ""
-            ).strip()
-            if action_type and not re.fullmatch(r"\d{1,4}", action_type):
-                return False, "invalid_configuration"
-            if action_type:
-                # Repost Remover's direct route; its action_type and optional
-                # response marker must come from runtime configuration.
-                path = "/tiktok/v1/upvote/delete"
-                params = {
-                    "aid": "1988",
-                    "app_name": "tiktok_web",
-                    "device_platform": "web_pc",
-                    "item_id": video_id,
-                    "action_type": action_type,
-                }
-                payload = None
-                request_headers = {
-                    "Accept": "*/*",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                }
-            else:
-                # Keep current behavior until the required runtime action_type
-                # is available; never guess a value for a real account.
-                path = "/api/repost/delete/"
-                params = {"aid": "1988", "item_id": video_id}
-                payload = {"item_id": video_id, "aweme_id": video_id, "aid": "1988"}
+            # Verified TikTok web request for deleting exactly one repost.
+            path = "/tiktok/v1/upvote/delete"
+            params = {"aid": "1988", "item_id": video_id}
+            payload = ""
+            request_headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
         try:
             response = self.session.post(
                 f"{TIKTOK_BASE_URL}{path}",
@@ -428,16 +435,6 @@ class TikTokManager:
             return False, "request_failed"
         if http_status != 200:
             return False, f"http_{http_status}"
-
-        response_text = getattr(response, "text", "")
-        if (
-            mode == "reposts"
-            and action_type
-            and success_marker
-            and isinstance(response_text, str)
-            and success_marker in response_text
-        ):
-            return True, ""
 
         result = self._response_json(response)
         if not result:
