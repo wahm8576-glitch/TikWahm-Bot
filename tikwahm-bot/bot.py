@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""نسخة محدثة لبوت TikWahm مع تدوير تلقائي للبروكسي بعد كل محاولة."""
+"""بوت TikWahm: تبديل البروكسي عند فشل الاتصال أو انتهاء المهلة فقط."""
 import asyncio
 from collections import OrderedDict
 import base64
@@ -996,6 +996,18 @@ class _ProxyConnectionBroken(_RetryableFinTokError):
 class _FinTokRequestRejected(_RetryableFinTokError):
     """Raised when Tikip refuses a request or shows a challenge page."""
 
+    def __init__(self, message, *, status=None, access_restricted=False):
+        super().__init__(message)
+        self.status = status
+        self.access_restricted = access_restricted
+
+
+class _FinTokAccessRestricted(_FinTokRequestRejected):
+    """Raised when the upstream explicitly blocks access for this lookup."""
+
+    def __init__(self, message, *, status=None):
+        super().__init__(message, status=status, access_restricted=True)
+
 
 class _FinTokAttemptTimedOut(_RetryableFinTokError):
     """Raised when a direct Tikip API request times out."""
@@ -1006,15 +1018,31 @@ class _FinTokNoData(Exception):
 
 
 async def _get_next_proxy():
-    """سحب البروكسي الحالي وتقديم المؤشر للبروكسي التالي تلقائياً لكل محاولة."""
-    global _ACTIVE_PROXY_INDEX
+    """Return the current proxy without advancing the shared rotation index."""
     async with _PROXY_LOCK:
         total = len(_PROXY_POOL)
         if total == 0:
             return None, -1
         current_index = _ACTIVE_PROXY_INDEX % total
-        _ACTIVE_PROXY_INDEX = (current_index + 1) % total
         return _PROXY_POOL[current_index], current_index
+
+
+async def _advance_proxy_after_transport_failure(proxy_index):
+    """Advance once after a real connection/timeout failure.
+
+    The expected index guard makes concurrent lookups safe: if another lookup
+    has already advanced the pool, this failure does not skip an additional
+    proxy. HTTP rejection, CAPTCHA, no-data, and successful requests must not
+    call this function.
+    """
+    global _ACTIVE_PROXY_INDEX
+    async with _PROXY_LOCK:
+        total = len(_PROXY_POOL)
+        if not total:
+            return
+        current_index = _ACTIVE_PROXY_INDEX % total
+        if current_index == proxy_index:
+            _ACTIVE_PROXY_INDEX = (current_index + 1) % total
 
 
 def _fintok_signature(timestamp, *parts):
@@ -1055,8 +1083,10 @@ def _request_fintok_payload(path, params, signature_parts, proxy, origin=FINTOK_
     except urllib.error.HTTPError as exc:
         exc.close()
         if exc.code in {401, 403, 429}:
-            raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE) from exc
-        raise _FinTokRequestRejected(f"FinTok HTTP {exc.code}") from exc
+            raise _FinTokAccessRestricted(
+                _PROVIDER_RESTRICTION_MESSAGE, status=exc.code
+            ) from exc
+        raise _FinTokRequestRejected(f"FinTok HTTP {exc.code}", status=exc.code) from exc
     except (socket.timeout, TimeoutError) as exc:
         raise _FinTokAttemptTimedOut from exc
     except urllib.error.URLError as exc:
@@ -1071,15 +1101,24 @@ def _request_fintok_payload(path, params, signature_parts, proxy, origin=FINTOK_
         raise _ProxyConnectionBroken from exc
 
     if not isinstance(status, int) or status < 200 or status >= 300:
-        raise _FinTokRequestRejected(f"FinTok HTTP {status}")
+        if status in {401, 403, 429}:
+            raise _FinTokAccessRestricted(
+                _PROVIDER_RESTRICTION_MESSAGE, status=status
+            )
+        raise _FinTokRequestRejected(f"FinTok HTTP {status}", status=status)
     if len(raw_body) > MAX_SOURCE_RESPONSE_BYTES:
-        raise _FinTokRequestRejected("FinTok returned an oversized response")
+        raise _FinTokRequestRejected("FinTok returned an oversized response", status=status)
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise _FinTokRequestRejected("FinTok returned an invalid response") from exc
+        body_text = raw_body.decode("utf-8", "replace").casefold()
+        if any(marker in body_text for marker in _PROVIDER_DENIAL_MARKERS):
+            raise _FinTokAccessRestricted(
+                _PROVIDER_RESTRICTION_MESSAGE, status=status
+            ) from exc
+        raise _FinTokRequestRejected("FinTok returned an invalid response", status=status) from exc
     if not isinstance(payload, dict):
-        raise _FinTokRequestRejected("FinTok returned an invalid response")
+        raise _FinTokRequestRejected("FinTok returned an invalid response", status=status)
     return payload
 
 
@@ -1100,11 +1139,11 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None, origin=
         message = str(profile_payload.get("message") or profile_payload.get("error") or "")
         payload_text = json.dumps(profile_payload, ensure_ascii=False).casefold()
         if any(marker in payload_text for marker in _PROVIDER_DENIAL_MARKERS):
-            raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
+            raise _FinTokAccessRestricted(_PROVIDER_RESTRICTION_MESSAGE)
         raise _FinTokNoData(message or "لم يعثر المصدر على بيانات عامة للحساب.")
     security_text = json.dumps(security_payload, ensure_ascii=False).casefold()
     if any(marker in security_text for marker in _PROVIDER_DENIAL_MARKERS):
-        raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
+        raise _FinTokAccessRestricted(_PROVIDER_RESTRICTION_MESSAGE)
     profile = profile_payload.get("data")
     if not isinstance(profile, dict):
         raise _FinTokRequestRejected("FinTok returned an invalid profile")
@@ -1117,6 +1156,9 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None, origin=
         request("/registered", params, (uid, secid)),
     )
     if str(active.get("status", "")).casefold() != "ok" or str(registered.get("status", "")).casefold() != "ok":
+        region_text = json.dumps([active, registered], ensure_ascii=False).casefold()
+        if any(marker in region_text for marker in _PROVIDER_DENIAL_MARKERS):
+            raise _FinTokAccessRestricted(_PROVIDER_RESTRICTION_MESSAGE)
         raise _FinTokRequestRejected("FinTok did not return both region results")
     active_data = active.get("data") if isinstance(active.get("data"), dict) else {}
     registered_data = registered.get("data") if isinstance(registered.get("data"), dict) else {}
@@ -1162,6 +1204,7 @@ async def fetch_data_from_fintok(username: str, progress=None):
             return result
         except _ProxyConnectionBroken:
             failures.append("connection")
+            await _advance_proxy_after_transport_failure(proxy_index)
             print(
                 f"FinTok source #{source_index + 1} failed to connect via proxy "
                 f"slot #{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
@@ -1170,32 +1213,41 @@ async def fetch_data_from_fintok(username: str, progress=None):
             )
         except (_FinTokAttemptTimedOut, asyncio.TimeoutError, TimeoutError):
             failures.append("timeout")
+            await _advance_proxy_after_transport_failure(proxy_index)
             print(
                 f"FinTok source #{source_index + 1} timed out via proxy slot "
                 f"#{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
                 "rotating to next source and proxy...",
                 flush=True,
             )
-        except _FinTokRequestRejected:
+        except _FinTokAccessRestricted as exc:
+            failures.append("restricted")
+            print(
+                f"FinTok source #{source_index + 1} access was restricted via proxy "
+                f"slot #{proxy_index + 1} (HTTP {exc.status or 'denial'}); stopping lookup.",
+                flush=True,
+            )
+            return _PROVIDER_RESTRICTION_MESSAGE
+        except _FinTokRequestRejected as exc:
             failures.append("rejected")
             print(
                 f"FinTok source #{source_index + 1} was rejected via proxy slot "
-                f"#{proxy_index + 1} after {time.monotonic() - attempt_started:.2f}s; "
-                "rotating to next source and proxy...",
+                f"#{proxy_index + 1} (HTTP {exc.status or 'unknown'}) after "
+                f"{time.monotonic() - attempt_started:.2f}s; rotating to next source...",
                 flush=True,
             )
         except _FinTokNoData:
             failures.append("no_data")
             print(
                 f"FinTok source #{source_index + 1} returned no profile via proxy "
-                f"slot #{proxy_index + 1}; rotating to next source and proxy.",
+                f"slot #{proxy_index + 1}; rotating to next source.",
                 flush=True,
             )
         except Exception as exc:
             failures.append(type(exc).__name__)
             print(
                 f"FinTok source #{source_index + 1} failed via proxy slot "
-                f"#{proxy_index + 1} ({type(exc).__name__}); rotating to next source and proxy.",
+                f"#{proxy_index + 1} ({type(exc).__name__}); rotating to next source.",
                 flush=True,
             )
 
@@ -2826,7 +2878,7 @@ async def _send_api_menu(chat_id, user, reply_to_message_id=None):
         text = (
             "TikWahm Public Data API (beta)\n"
             "Read public profiles and up to 3 visible followers/following entries. "
-            "Every data request needs an API key; 10 requests per minute per key. "
+            "Every data request needs an API key; 10 requests per minute shared across all keys for each Telegram user. "
             "Keys expire after 24 hours. Private account tools and sensitive fields are not exposed.\n\n"
             + (f"Docs: {docs_url}" if docs_url else "Developer docs appear after the test service is deployed.")
         )
@@ -2834,7 +2886,7 @@ async def _send_api_menu(chat_id, user, reply_to_message_id=None):
         text = (
             "واجهة TikWahm API للبيانات العامة (تجريبية)\n"
             "تتيح الملف العام وأول ٣ عناصر ظاهرة من المتابعين/الذين يتابعهم الحساب. "
-            "كل طلب بيانات يحتاج مفتاحًا؛ الحد ١٠ طلبات في الدقيقة لكل مفتاح، وصلاحيته ٢٤ ساعة. "
+            "كل طلب بيانات يحتاج مفتاحًا؛ الحد ١٠ طلبات في الدقيقة مشترك بين جميع مفاتيح مستخدم تيليجرام الواحد، وصلاحيته ٢٤ ساعة. "
             "لا نعرض أدوات الحساب الخاص أو الحقول الحساسة.\n\n"
             + (f"التوثيق والأمثلة: {docs_url}" if docs_url else "يظهر رابط التوثيق بعد نشر الخدمة التجريبية.")
         )
@@ -3837,6 +3889,18 @@ class _BridglyRequestError(Exception):
         self.status = status
 
 
+class _SocialListAccessRestricted(_BridglyRequestError):
+    """The social-list provider explicitly denied access for this lookup."""
+
+
+class _BridglyProxyConnectionBroken(Exception):
+    """The social-list request failed to connect through the selected proxy."""
+
+
+class _BridglyListAttemptTimedOut(Exception):
+    """The social-list request exceeded its transport timeout."""
+
+
 class _BridglyPrivateAccountError(_BridglyRequestError):
     """TikTok does not expose the requested following list for a private account."""
 
@@ -4044,14 +4108,35 @@ def _request_site_social_list(user_id, list_kind, count, proxy, origin):
     except urllib.error.HTTPError as exc:
         status = exc.code
         exc.close()
+        if status in {401, 403, 429}:
+            raise _SocialListAccessRestricted(
+                f"Social-list HTTP {status}", status=status
+            ) from None
         raise _BridglyRequestError(f"Social-list HTTP {status}", status=status) from None
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        raise _BridglyRequestError(type(exc).__name__) from None
+    except (socket.timeout, TimeoutError) as exc:
+        raise _BridglyListAttemptTimedOut from exc
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        reason_text = str(reason or exc).casefold()
+        if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in reason_text:
+            raise _BridglyListAttemptTimedOut from exc
+        raise _BridglyProxyConnectionBroken from exc
+    except OSError as exc:
+        if "timed out" in str(exc).casefold():
+            raise _BridglyListAttemptTimedOut from exc
+        raise _BridglyProxyConnectionBroken from exc
 
     if not isinstance(status, int) or status < 200 or status >= 300:
+        if status in {401, 403, 429}:
+            raise _SocialListAccessRestricted(f"Social-list HTTP {status}", status=status)
         raise _BridglyRequestError(f"Social-list HTTP {status}", status=status)
     if len(raw_body) > MAX_SOURCE_RESPONSE_BYTES:
         raise _BridglyRequestError("Social-list response is oversized")
+    body_text = raw_body.decode("utf-8", "replace").casefold()
+    if any(marker in body_text for marker in _PROVIDER_DENIAL_MARKERS):
+        raise _SocialListAccessRestricted(
+            _PROVIDER_RESTRICTION_MESSAGE, status=status
+        )
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -4089,8 +4174,7 @@ def _request_site_social_list(user_id, list_kind, count, proxy, origin):
 
 
 async def _get_site_social_list(username, list_kind, count=MAX_FOLLOWER_NAMES, user_id=""):
-    """Fetch and cache a list, rotating among the three configured page origins."""
-    global _SOCIAL_SITE_INDEX
+    """Fetch and cache a list, trying the configured page origins in order."""
     if list_kind not in {"followers", "following"}:
         raise ValueError("unknown social list kind")
     if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= MAX_FOLLOWER_NAMES:
@@ -4131,11 +4215,8 @@ async def _get_site_social_list(username, list_kind, count=MAX_FOLLOWER_NAMES, u
             return [dict(user) for user in cached.get("users", [])]
         task = _SITE_LIST_TASKS.get(cache_key)
         if task is None:
-            async with _SOCIAL_SITE_LOCK:
-                start_index = _SOCIAL_SITE_INDEX % len(SOCIAL_SITE_ORIGINS)
-                _SOCIAL_SITE_INDEX = (start_index + 1) % len(SOCIAL_SITE_ORIGINS)
             task = asyncio.create_task(
-                _fetch_site_list_with_fallback(uid, list_kind, count, start_index)
+                _fetch_site_list_with_fallback(uid, list_kind, count, 0)
             )
             _SITE_LIST_TASKS[cache_key] = task
 
@@ -4161,10 +4242,9 @@ async def _fetch_site_list_with_fallback(user_id, list_kind, count, start_index)
     if not _PROXY_POOL:
         raise _BridglyRequestError("No configured proxy is available")
     errors = []
-    # One bounded attempt per public page origin; each attempt consumes the
-    # next proxy slot, and the next request starts at the next origin.
-    for offset in range(len(SOCIAL_SITE_ORIGINS)):
-        origin = SOCIAL_SITE_ORIGINS[(start_index + offset) % len(SOCIAL_SITE_ORIGINS)]
+    # One bounded attempt per public page origin in the required order. The
+    # current proxy is reused unless this attempt has a transport failure.
+    for offset, origin in enumerate(SOCIAL_SITE_ORIGINS):
         proxy, proxy_index = await _get_next_proxy()
         try:
             async with _SOURCE_SEMAPHORE:
@@ -4176,11 +4256,29 @@ async def _fetch_site_list_with_fallback(user_id, list_kind, count, start_index)
                 f"and proxy slot #{proxy_index + 1}.", flush=True,
             )
             return users
+        except _SocialListAccessRestricted as exc:
+            errors.append(exc.status or type(exc).__name__)
+            print(
+                f"Social-list {list_kind} source {offset + 1} access was restricted "
+                f"via proxy slot #{proxy_index + 1} (HTTP {exc.status or 'denial'}); "
+                "stopping lookup.", flush=True,
+            )
+            raise
         except _BridglyRequestError as exc:
             errors.append(exc.status or type(exc).__name__)
             print(
                 f"Social-list {list_kind} source {offset + 1} failed via proxy "
-                f"slot #{proxy_index + 1}; rotating to next source.", flush=True,
+                f"slot #{proxy_index + 1} ({exc.status or 'no data'}); rotating to next source.",
+                flush=True,
+            )
+        except (_BridglyProxyConnectionBroken, _BridglyListAttemptTimedOut,
+                asyncio.TimeoutError, TimeoutError) as exc:
+            errors.append(type(exc).__name__)
+            await _advance_proxy_after_transport_failure(proxy_index)
+            print(
+                f"Social-list {list_kind} source {offset + 1} had a transport "
+                f"failure via proxy slot #{proxy_index + 1}; advancing proxy "
+                "and rotating to next source.", flush=True,
             )
         except Exception as exc:
             errors.append(type(exc).__name__)

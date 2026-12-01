@@ -672,10 +672,7 @@ class BridglyListTests(unittest.TestCase):
                     )
 
         self.arun(scenario())
-        self.assertEqual(seen, [
-            bot.SOCIAL_SITE_ORIGINS[2], bot.SOCIAL_SITE_ORIGINS[0],
-            bot.SOCIAL_SITE_ORIGINS[1],
-        ])
+        self.assertEqual(seen, list(bot.SOCIAL_SITE_ORIGINS))
 
     def test_site_list_cache_is_scoped_by_uid_kind_and_access_count(self):
         users = self.sample_users("cached")
@@ -705,9 +702,127 @@ class BridglyListTests(unittest.TestCase):
             [call.args for call in fetch.await_args_list],
             [
                 ("7090596962206893062", "followers", 3, 0),
-                ("7090596962206893062", "followers", 13, 1),
+                ("7090596962206893062", "followers", 13, 0),
             ],
         )
+
+    def test_site_fallback_keeps_proxy_for_404_and_no_data(self):
+        proxies = [
+            {"host": f"proxy{index}", "port": 8080, "username": "u", "password": "p"}
+            for index in range(2)
+        ]
+        seen = []
+
+        async def fake_to_thread(fn, *args):
+            seen.append((args[3]["host"], args[4]))
+            if len(seen) == 1:
+                raise bot._BridglyRequestError("HTTP 404", status=404)
+            if len(seen) == 2:
+                raise bot._BridglyRequestError("no users")
+            return self.sample_users("recovered")[:3]
+
+        async def scenario():
+            with patch.object(bot, "_PROXY_POOL", proxies), patch.object(
+                bot, "_ACTIVE_PROXY_INDEX", 0
+            ), patch.object(bot, "_get_next_proxy", new_callable=AsyncMock,
+                            return_value=(proxies[0], 0)), patch.object(
+                bot.asyncio, "to_thread", new=fake_to_thread
+            ):
+                return await bot._fetch_site_list_with_fallback(
+                    "7090596962206893062", "followers", 3, 0
+                )
+
+        result = self.arun(scenario())
+        self.assertEqual(result, self.sample_users("recovered")[:3])
+        self.assertEqual(seen, [
+            ("proxy0", bot.SOCIAL_SITE_ORIGINS[0]),
+            ("proxy0", bot.SOCIAL_SITE_ORIGINS[1]),
+            ("proxy0", bot.SOCIAL_SITE_ORIGINS[2]),
+        ])
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
+
+    def test_site_fallback_stops_on_403_429_or_denial_marker_without_proxy_change(self):
+        proxies = [
+            {"host": f"proxy{index}", "port": 8080, "username": "u", "password": "p"}
+            for index in range(2)
+        ]
+        for denial in (
+            bot._SocialListAccessRestricted("HTTP 403", status=403),
+            bot._SocialListAccessRestricted("HTTP 429", status=429),
+            bot._SocialListAccessRestricted("CAPTCHA", status=200),
+        ):
+            with self.subTest(denial=str(denial)):
+                seen = []
+
+                async def denied_to_thread(fn, *args):
+                    seen.append((args[3]["host"], args[4]))
+                    raise denial
+
+                async def scenario():
+                    with patch.object(bot, "_PROXY_POOL", proxies), patch.object(
+                        bot, "_ACTIVE_PROXY_INDEX", 0
+                    ), patch.object(
+                        bot, "_get_next_proxy", new_callable=AsyncMock,
+                        return_value=(proxies[0], 0),
+                    ), patch.object(bot.asyncio, "to_thread", new=denied_to_thread):
+                        with self.assertRaises(bot._SocialListAccessRestricted):
+                            await bot._fetch_site_list_with_fallback(
+                                "7090596962206893062", "followers", 3, 0
+                            )
+
+                self.arun(scenario())
+                self.assertEqual(seen, [("proxy0", bot.SOCIAL_SITE_ORIGINS[0])])
+                self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
+
+    def test_site_response_denial_marker_is_terminal_and_preserves_status(self):
+        response = FakeResponse({"error": "Please complete CAPTCHA"}, status=200)
+        opener = FakeOpener(response)
+        proxy = {"host": "proxy.example", "port": 8080, "username": "u", "password": "p"}
+        with patch.object(bot.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaises(bot._SocialListAccessRestricted) as caught:
+                bot._request_site_social_list(
+                    "7090596962206893062", "followers", 3, proxy,
+                    bot.SOCIAL_SITE_ORIGINS[0],
+                )
+        self.assertEqual(caught.exception.status, 200)
+
+    def test_site_fallback_advances_proxy_only_for_connection_or_timeout(self):
+        proxies = [
+            {"host": f"proxy{index}", "port": 8080, "username": "u", "password": "p"}
+            for index in range(2)
+        ]
+        seen = []
+
+        async def fake_to_thread(fn, *args):
+            seen.append((args[3]["host"], args[4]))
+            if len(seen) == 1:
+                raise bot._BridglyProxyConnectionBroken()
+            if len(seen) == 2:
+                raise bot._BridglyListAttemptTimedOut()
+            return self.sample_users("transport")[:3]
+
+        async def current_proxy():
+            index = bot._ACTIVE_PROXY_INDEX
+            return proxies[index], index
+
+        async def scenario():
+            with patch.object(bot, "_PROXY_POOL", proxies), patch.object(
+                bot, "_ACTIVE_PROXY_INDEX", 0
+            ), patch.object(bot, "_get_next_proxy", side_effect=current_proxy), patch.object(
+                bot.asyncio, "to_thread", new=fake_to_thread
+            ):
+                return await bot._fetch_site_list_with_fallback(
+                    "7090596962206893062", "followers", 3, 0
+                )
+
+        result = self.arun(scenario())
+        self.assertEqual(result, self.sample_users("transport")[:3])
+        self.assertEqual(seen, [
+            ("proxy0", bot.SOCIAL_SITE_ORIGINS[0]),
+            ("proxy1", bot.SOCIAL_SITE_ORIGINS[1]),
+            ("proxy0", bot.SOCIAL_SITE_ORIGINS[2]),
+        ])
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
 
 
 if __name__ == "__main__":

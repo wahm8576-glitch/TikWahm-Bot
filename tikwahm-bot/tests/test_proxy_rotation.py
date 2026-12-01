@@ -41,23 +41,23 @@ class ProxyRotationTests(unittest.TestCase):
     def arun(awaitable):
         return asyncio.run(awaitable)
 
-    def test_rejections_rotate_through_sites_and_proxies_in_order(self):
-        seen = []
+    def test_access_restrictions_stop_after_first_origin_and_keep_proxy(self):
+        for restriction in (403, 429, "CAPTCHA challenge"):
+            with self.subTest(restriction=restriction):
+                seen = []
 
-        async def fake_fetch(username, proxy, progress=None, origin=bot.FINTOK_URL):
-            seen.append((proxy["host"], origin))
-            if len(seen) < 3:
-                raise bot._FinTokRequestRejected("HTTP 403")
-            return {"ok": username}
+                async def denied_fetch(username, proxy, progress=None, origin=bot.FINTOK_URL):
+                    seen.append((proxy["host"], origin))
+                    raise bot._FinTokAccessRestricted(
+                        str(restriction),
+                        status=restriction if isinstance(restriction, int) else 200,
+                    )
 
-        with patch.object(bot, "_fetch_once_through_proxy", fake_fetch):
-            result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
-        self.assertEqual(
-            seen,
-            [(f"proxy-{i}", origin) for i, origin in enumerate(bot.SOCIAL_SITE_ORIGINS)],
-        )
-        self.assertEqual(result, {"ok": "public_test_account"})
-        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 3)
+                with patch.object(bot, "_fetch_once_through_proxy", denied_fetch):
+                    result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
+                self.assertEqual(result, bot._PROVIDER_RESTRICTION_MESSAGE)
+                self.assertEqual(seen, [("proxy-0", bot.SOCIAL_SITE_ORIGINS[0])])
+                self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
 
     def test_all_sites_are_tried_and_proxy_rotation_continues_across_searches(self):
         seen = []
@@ -78,7 +78,7 @@ class ProxyRotationTests(unittest.TestCase):
         self.assertEqual(seen, expected_pairs)
         self.assertEqual(bot._ACTIVE_PROXY_INDEX, 2)
 
-    def test_success_advances_the_starting_proxy_for_next_search(self):
+    def test_success_keeps_the_current_proxy_for_next_search(self):
         seen = []
 
         async def succeed(username, proxy, progress=None, origin=bot.FINTOK_URL):
@@ -88,7 +88,8 @@ class ProxyRotationTests(unittest.TestCase):
         with patch.object(bot, "_fetch_once_through_proxy", succeed):
             self.assertEqual(self.arun(bot.fetch_data_from_fintok("first")), "ok")
             self.assertEqual(self.arun(bot.fetch_data_from_fintok("second")), "ok")
-        self.assertEqual(seen, ["proxy-0", "proxy-1"])
+        self.assertEqual(seen, ["proxy-0", "proxy-0"])
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 0)
 
     def test_no_profile_from_one_site_falls_through_to_the_next_site(self):
         seen = []
@@ -106,9 +107,48 @@ class ProxyRotationTests(unittest.TestCase):
             seen,
             [
                 ("proxy-0", bot.SOCIAL_SITE_ORIGINS[0]),
-                ("proxy-1", bot.SOCIAL_SITE_ORIGINS[1]),
+                ("proxy-0", bot.SOCIAL_SITE_ORIGINS[1]),
             ],
         )
+
+    def test_connection_failure_advances_proxy_but_timeout_then_success_reuses_it(self):
+        seen = []
+
+        async def transport_then_success(username, proxy, progress=None, origin=bot.FINTOK_URL):
+            seen.append((proxy["host"], origin))
+            if len(seen) == 1:
+                raise bot._ProxyConnectionBroken("connection failed")
+            return {"ok": username}
+
+        with patch.object(bot, "_fetch_once_through_proxy", transport_then_success):
+            result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
+        self.assertEqual(result, {"ok": "public_test_account"})
+        self.assertEqual(seen, [
+            ("proxy-0", bot.SOCIAL_SITE_ORIGINS[0]),
+            ("proxy-1", bot.SOCIAL_SITE_ORIGINS[1]),
+        ])
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 1)
+
+    def test_timeout_advances_proxy_and_http_rejections_do_not(self):
+        seen = []
+
+        async def timeout_then_rejection_then_success(username, proxy, progress=None, origin=bot.FINTOK_URL):
+            seen.append((proxy["host"], origin))
+            if len(seen) == 1:
+                raise bot._FinTokAttemptTimedOut()
+            if len(seen) == 2:
+                raise bot._FinTokRequestRejected("HTTP 404", status=404)
+            return {"ok": username}
+
+        with patch.object(bot, "_fetch_once_through_proxy", timeout_then_rejection_then_success):
+            result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
+        self.assertEqual(result, {"ok": "public_test_account"})
+        self.assertEqual(seen, [
+            ("proxy-0", bot.SOCIAL_SITE_ORIGINS[0]),
+            ("proxy-1", bot.SOCIAL_SITE_ORIGINS[1]),
+            ("proxy-1", bot.SOCIAL_SITE_ORIGINS[2]),
+        ])
+        self.assertEqual(bot._ACTIVE_PROXY_INDEX, 1)
 
 
 class FinTokRequestTests(unittest.TestCase):
@@ -173,13 +213,26 @@ class FinTokRequestTests(unittest.TestCase):
         self.assertEqual(opener.request.get_header("Origin"), origin)
         self.assertEqual(opener.request.get_header("Referer"), origin + "/")
 
-    def test_http_throttle_is_retryable_for_proxy_rotation(self):
+    def test_http_throttle_is_access_restricted(self):
         class ThrottledOpener:
             def open(self, request, timeout):
                 raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
 
         with patch.object(bot.urllib.request, "build_opener", return_value=ThrottledOpener()):
-            with self.assertRaises(bot._FinTokRequestRejected):
+            with self.assertRaises(bot._FinTokAccessRestricted):
+                bot._request_fintok_payload("/", {"username": "iwahm"}, ("iwahm",), self.proxy)
+
+    def test_html_captcha_is_access_restricted(self):
+        class ChallengeResponse(self.FakeResponse):
+            def read(self, _limit):
+                return b"<html>CAPTCHA: verify you are human</html>"
+
+        class ChallengeOpener:
+            def open(self, request, timeout):
+                return ChallengeResponse(None)
+
+        with patch.object(bot.urllib.request, "build_opener", return_value=ChallengeOpener()):
+            with self.assertRaises(bot._FinTokAccessRestricted):
                 bot._request_fintok_payload("/", {"username": "iwahm"}, ("iwahm",), self.proxy)
 
     def test_timeout_and_connection_failure_are_classified_for_rotation(self):
