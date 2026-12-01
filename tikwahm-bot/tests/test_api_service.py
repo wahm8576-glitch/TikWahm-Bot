@@ -44,6 +44,8 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         self.secret = api_service.derive_signing_secret("route-test-token")
         self.profile_calls = []
         self.list_calls = []
+        self.video_calls = []
+        video_bytes = b"\x00\x00\x00\x18ftypisom" + (b"x" * 32)
 
         async def profile_lookup(username):
             self.profile_calls.append(username)
@@ -68,9 +70,21 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
                 "cache_hit": True,
             }
 
+        async def video_download(url):
+            self.video_calls.append(url)
+            if "sourcefail" in url:
+                raise api_service.APIUpstreamError("private upstream detail")
+            if "badmp4" in url:
+                return b"not-an-mp4-file"
+            return video_bytes
+
         self.app = FastAPI()
         self.app.include_router(api_service.create_api_router(
-            self.secret, profile_lookup, social_lookup
+            self.secret,
+            profile_lookup,
+            social_lookup,
+            video_download=video_download,
+            video_url_validator=lambda url: bot._extract_tiktok_video_url(url) == url,
         ))
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
@@ -110,6 +124,74 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(too_many.status_code, 422)
 
+    async def test_account_search_accepts_username_and_profile_url(self):
+        by_username = await self.client.get(
+            "/api/v1/search/accounts?q=%40sample", headers=self.headers
+        )
+        by_url = await self.client.get(
+            "/api/v1/search/accounts",
+            params={"q": "https://www.tiktok.com/@sample"},
+            headers=self.headers,
+        )
+        self.assertEqual(by_username.status_code, 200)
+        self.assertEqual(by_url.status_code, 200)
+        self.assertEqual(by_url.json()["data"]["username"], "sample")
+        self.assertEqual(by_url.json()["meta"]["search_type"], "public username lookup")
+        self.assertEqual(self.profile_calls, ["sample", "sample"])
+
+    async def test_account_search_rejects_non_tiktok_urls(self):
+        response = await self.client.get(
+            "/api/v1/search/accounts",
+            params={"q": "https://example.com/@sample"},
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.profile_calls, [])
+
+    async def test_video_download_requires_key_and_returns_mp4_attachment(self):
+        payload = {"url": "https://www.tiktok.com/@demo/video/123456"}
+        unauthorized = await self.client.post("/api/v1/media/video", json=payload)
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(self.video_calls, [])
+
+        response = await self.client.post(
+            "/api/v1/media/video", json=payload, headers=self.headers
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "video/mp4")
+        self.assertIn("attachment", response.headers["content-disposition"])
+        self.assertEqual(response.content[4:8], b"ftyp")
+        self.assertEqual(self.video_calls, [payload["url"]])
+
+    async def test_video_download_rejects_untrusted_or_nonvideo_links(self):
+        for url in (
+            "https://example.com/video/123",
+            "https://www.tiktok.com/@demo",
+            "https://www.tiktok.com.evil.invalid/@demo/video/123",
+        ):
+            with self.subTest(url=url):
+                response = await self.client.post(
+                    "/api/v1/media/video", json={"url": url}, headers=self.headers
+                )
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.video_calls, [])
+
+    async def test_video_download_maps_source_and_payload_errors(self):
+        source_failure = await self.client.post(
+            "/api/v1/media/video",
+            json={"url": "https://www.tiktok.com/@sourcefail/video/123"},
+            headers=self.headers,
+        )
+        self.assertEqual(source_failure.status_code, 503)
+        self.assertNotIn("private upstream detail", source_failure.text)
+
+        bad_payload = await self.client.post(
+            "/api/v1/media/video",
+            json={"url": "https://www.tiktok.com/@badmp4/video/123"},
+            headers=self.headers,
+        )
+        self.assertEqual(bad_payload.status_code, 502)
+
     async def test_invalid_key_is_rejected(self):
         response = await self.client.get(
             "/api/v1/profile/sample", headers={"X-API-Key": "invalid"}
@@ -117,11 +199,14 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(self.profile_calls, [])
 
-    async def test_rate_limit_is_per_key(self):
+    async def test_rate_limit_is_per_user_subject(self):
         api_service.reset_rate_limits_for_tests()
+        second_key, _ = api_service.issue_api_key(777, self.secret)
+        second_headers = {"X-API-Key": second_key}
         statuses = []
-        for _ in range(api_service.API_RATE_LIMIT + 1):
-            response = await self.client.get("/api/v1/profile/sample", headers=self.headers)
+        for index in range(api_service.API_RATE_LIMIT + 1):
+            headers = self.headers if index % 2 else second_headers
+            response = await self.client.get("/api/v1/profile/sample", headers=headers)
             statuses.append(response.status_code)
         self.assertEqual(statuses[:-1], [200] * api_service.API_RATE_LIMIT)
         self.assertEqual(statuses[-1], 429)
@@ -133,6 +218,15 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(security["type"], "apiKey")
         self.assertEqual(security["in"], "header")
         self.assertEqual(security["name"], "X-API-Key")
+        self.assertIn("/api/v1/search/accounts", schema["paths"])
+        self.assertIn("/api/v1/media/video", schema["paths"])
+
+    async def test_docs_describe_supported_and_unsupported_media(self):
+        docs = api_service.api_docs_html()
+        self.assertIn("/api/v1/search/accounts?q=", docs)
+        self.assertIn("/api/v1/media/video", docs)
+        self.assertIn("تنزيل الصور والستوري غير متاح", docs)
+        self.assertIn("tikwahm-bot-new.onrender.com", docs)
 
 
 class PublicProfileAllowlistTests(unittest.TestCase):

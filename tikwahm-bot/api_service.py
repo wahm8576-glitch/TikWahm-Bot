@@ -16,12 +16,15 @@ import threading
 import time
 from typing import Awaitable, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Security
 from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, Field
+from urllib.parse import urlsplit
 
 API_KEY_TTL_SECONDS = 24 * 60 * 60
 API_RATE_LIMIT = 10
 API_RATE_WINDOW_SECONDS = 60
+API_MAX_VIDEO_BYTES = 47 * 1024 * 1024
 API_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._]{1,24}$")
 _API_RATE_BUCKETS = OrderedDict()
 _API_RATE_LOCK = threading.Lock()
@@ -139,10 +142,50 @@ class APIUpstreamError(Exception):
     """Raised when a configured TikWahm public-data source is unavailable."""
 
 
+class APIInputError(Exception):
+    """Raised when a supplied value is not accepted by a public-data adapter."""
+
+
+class VideoDownloadRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+
+
+def _normalize_public_account_query(query):
+    candidate = str(query or "").strip()
+    if candidate.startswith("@"):
+        candidate = candidate[1:]
+    if API_USERNAME_PATTERN.fullmatch(candidate):
+        return candidate
+    try:
+        parsed = urlsplit(candidate)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or (parsed.hostname or "").lower().rstrip(".") not in {"tiktok.com", "www.tiktok.com"}
+            or parsed.username or parsed.password or parsed.port
+        ):
+            return None
+    except ValueError:
+        return None
+    match = re.fullmatch(r"/@([A-Za-z0-9._]{1,24})/?", parsed.path or "")
+    return match.group(1) if match else None
+
+
+def _is_strict_tiktok_video_url(url, validator):
+    value = str(url or "").strip()
+    if not validator or not value or any(char.isspace() for char in value):
+        return False
+    try:
+        return bool(validator(value))
+    except Exception:
+        return False
+
+
 def create_api_router(
     signing_secret: bytes,
     profile_lookup: Callable[[str], Awaitable[dict]],
     social_list_lookup: Callable[[str, str, int], Awaitable[dict]],
+    video_download: Callable[[str], Awaitable[bytes]] | None = None,
+    video_url_validator: Callable[[str], bool] | None = None,
 ):
     """Build the API router around existing, allowlisted TikWahm data adapters."""
     router = APIRouter(prefix="/api/v1", tags=["TikWahm public data"])
@@ -169,22 +212,19 @@ def create_api_router(
         normalized = username.strip().lstrip("@")
         if not API_USERNAME_PATTERN.fullmatch(normalized):
             raise HTTPException(status_code=400, detail="Invalid TikTok username.")
-        try:
-            result = await profile_lookup(normalized)
-        except APIUpstreamError:
-            raise HTTPException(status_code=503, detail="Public profile source is temporarily unavailable.") from None
-        if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
-            raise HTTPException(status_code=502, detail="The upstream source returned no usable public profile.")
-        return {
-            "data": result["data"],
-            "meta": {
-                "api_version": "v1",
-                "source": result.get("source", "TikWahm public-data adapter"),
-                "fetched_at": datetime.now(timezone.utc).isoformat(),
-                "cache_hit": bool(result.get("cache_hit", False)),
-                "notice": "Public, third-party source data may be incomplete or change without notice.",
-            },
-        }
+        return await _get_profile_response(normalized, profile_lookup)
+
+    @router.get("/search/accounts", summary="Search for one public account")
+    async def search_public_account(q: str = Query(..., min_length=1, max_length=2048), _claims=Depends(authenticated_claims)):
+        normalized = _normalize_public_account_query(q)
+        if not normalized:
+            raise HTTPException(
+                status_code=400,
+                detail="Enter a TikTok username or a public TikTok profile URL.",
+            )
+        result = await _get_profile_response(normalized, profile_lookup)
+        result["meta"]["search_type"] = "public username lookup"
+        return result
 
     @router.get(
         "/profile/{username}/followers",
@@ -208,7 +248,56 @@ def create_api_router(
     ):
         return await _get_social_response(username, "following", limit, social_list_lookup)
 
+    @router.post("/media/video", summary="Download a public TikTok video", responses={200: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}}})
+    async def download_public_video(payload: VideoDownloadRequest, _claims=Depends(authenticated_claims)):
+        url = payload.url.strip()
+        if not _is_strict_tiktok_video_url(url, video_url_validator):
+            raise HTTPException(
+                status_code=400,
+                detail="Provide one supported public TikTok video URL.",
+            )
+        if video_download is None:
+            raise HTTPException(status_code=501, detail="Video downloads are not enabled in this API deployment.")
+        try:
+            content = await video_download(url)
+        except APIInputError:
+            raise HTTPException(status_code=400, detail="Provide one supported public TikTok video URL.") from None
+        except APIUpstreamError:
+            raise HTTPException(status_code=503, detail="The public TikTok video source is temporarily unavailable.") from None
+        if not isinstance(content, (bytes, bytearray)) or len(content) < 12 or bytes(content)[4:8] != b"ftyp":
+            raise HTTPException(status_code=502, detail="The source did not return a usable MP4 video.")
+        if len(content) > API_MAX_VIDEO_BYTES:
+            raise HTTPException(status_code=502, detail="The source returned a video larger than the supported limit.")
+        return Response(
+            content=bytes(content),
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": 'attachment; filename="tikwahm-video.mp4"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     return router
+
+
+async def _get_profile_response(username, profile_lookup):
+    try:
+        result = await profile_lookup(username)
+    except APIUpstreamError:
+        raise HTTPException(status_code=503, detail="Public profile source is temporarily unavailable.") from None
+    if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+        raise HTTPException(status_code=502, detail="The upstream source returned no usable public profile.")
+    return {
+        "data": result["data"],
+        "meta": {
+            "api_version": "v1",
+            "source": result.get("source", "TikWahm public-data adapter"),
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "cache_hit": bool(result.get("cache_hit", False)),
+            "notice": "Public, third-party source data may be incomplete or change without notice.",
+        },
+    }
 
 
 async def _get_social_response(username, list_kind, limit, social_list_lookup):
@@ -257,12 +346,14 @@ h1,h2,h3{line-height:1.3}h1{color:var(--mint);font-size:1.8rem}h2{color:var(--bl
 <div class="en"><h2>Quick start</h2><ol><li>Open the bot in a private chat, choose “API Service”, then “Generate API Key”.</li><li>Store it in the <code>TIKWAHM_API_KEY</code> environment variable. Never commit it or expose it in a public client.</li><li>Send HTTPS requests to one of the routes below. Keys expire after 24 hours and can be reissued in the bot.</li></ol><p class="warn">Pilot keys cannot be individually revoked immediately. If one leaks, issue a replacement and let the old key expire. Rate limit: 10 requests per minute per Telegram user, shared across that user's keys.</p></div></section>
 <section><h2>المسارات المتاحة</h2><div class="grid">
 <div class="card"><h3><code>GET /api/v1/profile/{username}</code></h3><p>حقول عامة محددة: الاسم، اسم المستخدم، أعداد المتابعين/المتابَعين/الإعجابات، معرّف الحساب العام، اللغة، نوع الحساب، وتواريخ المصدر.</p></div>
+<div class="card"><h3><code>GET /api/v1/search/accounts?q=...</code></h3><p>ابحث عن حساب عام بكتابة اسم المستخدم أو رابط صفحة TikTok العامة.</p></div>
 <div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>أول ٣ متابعين متاحين للعامة كحد أقصى.</p></div>
-<div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>أول ٣ حسابات ظاهرة في قائمة «يتابع» كحد أقصى.</p></div></div>
-<p>المسارات التالية غير مشمولة في الإصدار التجريبي: الحسابات الخاصة/بيانات الأمان أو الموقع، أدوات إدارة/حذف الحساب، تنزيل الوسائط، والستوري (غير متاحة حاليًا). توثيق تفاعلي: <a href="/docs">/docs</a> · مخطط OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
-<div class="en"><h2>Available routes</h2><div class="grid"><div class="card"><h3><code>GET /api/v1/profile/{username}</code></h3><p>Allowlisted public fields: name, username, follower/following/like counts, public account ID, language, account type, and source timestamps.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>Up to the first three publicly available followers.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>Up to the first three entries in the public following list.</p></div></div><p>Not in this pilot: private-account/security or inferred location data, account-management/deletion actions, media downloads, and Stories (not currently available). Interactive docs: <a href="/docs">/docs</a> · OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p></div></section>
-<section><h2>نماذج استخدام بلغات برمجة شائعة</h2><p>استبدل <code>https://YOUR_API_HOST</code> بعنوان خدمة الاختبار، وضع مفتاحك في متغير البيئة.</p>
-<h3>cURL / Bash</h3><pre>curl --fail-with-body 'https://YOUR_API_HOST/api/v1/profile/tiktok' \
+<div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>أول ٣ حسابات ظاهرة في قائمة «يتابع» كحد أقصى.</p></div>
+<div class="card"><h3><code>POST /api/v1/media/video</code></h3><p>نزّل فيديو TikTok عام عبر تدفق التنزيل الموجود في البوت؛ استجابة MP4 حتى ٤٧ MiB.</p></div></div>
+<p>الحسابات الخاصة، بيانات الأمان/الموقع، وأدوات إدارة الحساب غير مشمولة. تنزيل الصور والستوري غير متاح في النسخة الحالية؛ لا يُقبل إلا رابط فيديو TikTok مدعوم. توثيق تفاعلي: <a href="/docs">/docs</a> · مخطط OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
+<div class="en"><h2>Available routes</h2><div class="grid"><div class="card"><h3><code>GET /api/v1/profile/{username}</code></h3><p>Allowlisted public fields: name, username, follower/following/like counts, public account ID, language, account type, and source timestamps.</p></div><div class="card"><h3><code>GET /api/v1/search/accounts?q=...</code></h3><p>Look up one public account by username or public TikTok profile URL.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>Up to the first three publicly available followers.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>Up to the first three entries in the public following list.</p></div><div class="card"><h3><code>POST /api/v1/media/video</code></h3><p>Download a public TikTok video through the bot's existing flow; MP4 response up to 47 MiB.</p></div></div><p>Not in this pilot: private-account/security or inferred location data, account-management actions, photo downloads, and Stories. Interactive docs: <a href="/docs">/docs</a> · OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p></div></section>
+<section><h2>نماذج استخدام بلغات برمجة شائعة</h2><p>عنوان خدمة الاختبار هو <code>https://tikwahm-bot-new.onrender.com</code>؛ استبدل <code>YOUR_API_HOST</code> به في الأمثلة، وضع مفتاحك في متغير البيئة.</p>
+<h3>cURL / Bash</h3><pre>curl --fail-with-body 'https://YOUR_API_HOST/api/v1/search/accounts?q=koriskdzhec' \
   -H "X-API-Key: $TIKWAHM_API_KEY"</pre>
 <h3>Python</h3><pre>import os
 import requests
@@ -320,6 +411,78 @@ request["X-API-Key"] = ENV.fetch("TIKWAHM_API_KEY")
 response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
 raise response.body unless response.is_a?(Net::HTTPSuccess)
 puts JSON.parse(response.body)["data"]</pre>
+<h3>تنزيل الفيديو: cURL / Bash</h3><pre>curl --fail-with-body -X POST "https://tikwahm-bot-new.onrender.com/api/v1/media/video" \
+  -H "X-API-Key: $TIKWAHM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"url":"https://www.tiktok.com/@creator/video/1234567890"}' --output video.mp4</pre>
+<h3>تنزيل الفيديو: Python</h3><pre>import os
+from pathlib import Path
+import requests
+
+response = requests.post(
+    "https://tikwahm-bot-new.onrender.com/api/v1/media/video",
+    headers={"X-API-Key": os.environ["TIKWAHM_API_KEY"]},
+    json={"url": "https://www.tiktok.com/@creator/video/1234567890"},
+    timeout=120,
+)
+response.raise_for_status()
+Path("video.mp4").write_bytes(response.content)</pre>
+<h3>تنزيل الفيديو: JavaScript (Node.js)</h3><pre>import { writeFile } from "node:fs/promises";
+
+const response = await fetch("https://tikwahm-bot-new.onrender.com/api/v1/media/video", {
+  method: "POST",
+  headers: { "X-API-Key": process.env.TIKWAHM_API_KEY, "Content-Type": "application/json" },
+  body: JSON.stringify({ url: "https://www.tiktok.com/@creator/video/1234567890" })
+});
+if (!response.ok) throw new Error(`HTTP ${response.status}`);
+await writeFile("video.mp4", Buffer.from(await response.arrayBuffer()));</pre>
+<h3>تنزيل الفيديو: PHP</h3><pre>&lt;?php
+$url = "https://tikwahm-bot-new.onrender.com/api/v1/media/video";
+$body = json_encode(["url" =&gt; "https://www.tiktok.com/@creator/video/1234567890"], JSON_THROW_ON_ERROR);
+$ch = curl_init($url);
+curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER =&gt; true, CURLOPT_POST =&gt; true,
+  CURLOPT_POSTFIELDS =&gt; $body, CURLOPT_HTTPHEADER =&gt; [
+    "X-API-Key: " . getenv("TIKWAHM_API_KEY"), "Content-Type: application/json"]]);
+$video = curl_exec($ch);
+if ($video === false || curl_getinfo($ch, CURLINFO_HTTP_CODE) !== 200) { throw new RuntimeException(curl_error($ch) ?: "Download failed"); }
+file_put_contents("video.mp4", $video);
+curl_close($ch);</pre>
+<h3>تنزيل الفيديو: Java</h3><pre>var client = java.net.http.HttpClient.newHttpClient();
+var body = "{\"url\":\"https://www.tiktok.com/@creator/video/1234567890\"}";
+var request = java.net.http.HttpRequest.newBuilder()
+    .uri(java.net.URI.create("https://tikwahm-bot-new.onrender.com/api/v1/media/video"))
+    .header("X-API-Key", System.getenv("TIKWAHM_API_KEY"))
+    .header("Content-Type", "application/json")
+    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body)).build();
+var response = client.send(request, java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+if (response.statusCode() != 200) throw new RuntimeException("HTTP " + response.statusCode());
+java.nio.file.Files.write(java.nio.file.Path.of("video.mp4"), response.body());</pre>
+<h3>تنزيل الفيديو: Go</h3><pre>payload := []byte(`{"url":"https://www.tiktok.com/@creator/video/1234567890"}`)
+req, _ := http.NewRequest("POST", "https://tikwahm-bot-new.onrender.com/api/v1/media/video", bytes.NewReader(payload))
+req.Header.Set("X-API-Key", os.Getenv("TIKWAHM_API_KEY"))
+req.Header.Set("Content-Type", "application/json")
+resp, err := http.DefaultClient.Do(req)
+if err != nil { log.Fatal(err) }
+defer resp.Body.Close()
+if resp.StatusCode != http.StatusOK { log.Fatalf("HTTP %s", resp.Status) }
+file, err := os.Create("video.mp4")
+if err != nil { log.Fatal(err) }
+defer file.Close()
+if _, err := io.Copy(file, resp.Body); err != nil { log.Fatal(err) }</pre>
+<h3>تنزيل الفيديو: C#</h3><pre>using var client = new HttpClient();
+client.DefaultRequestHeaders.Add("X-API-Key", Environment.GetEnvironmentVariable("TIKWAHM_API_KEY"));
+var json = "{\"url\":\"https://www.tiktok.com/@creator/video/1234567890\"}";
+using var response = await client.PostAsync("https://tikwahm-bot-new.onrender.com/api/v1/media/video",
+    new StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+response.EnsureSuccessStatusCode();
+await File.WriteAllBytesAsync("video.mp4", await response.Content.ReadAsByteArrayAsync());</pre>
+<h3>تنزيل الفيديو: Ruby</h3><pre>require "net/http"
+require "json"
+uri = URI("https://tikwahm-bot-new.onrender.com/api/v1/media/video")
+request = Net::HTTP::Post.new(uri, {"X-API-Key" =&gt; ENV.fetch("TIKWAHM_API_KEY"), "Content-Type" =&gt; "application/json"})
+request.body = JSON.generate({url: "https://www.tiktok.com/@creator/video/1234567890"})
+response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+raise response.body unless response.is_a?(Net::HTTPSuccess)
+File.binwrite("video.mp4", response.body)</pre>
 <div class="en"><h2>Common programming-language examples</h2><p>Replace <code>https://YOUR_API_HOST</code> with the test service URL. Put your key in an environment variable; the examples use the same JSON response shape.</p></div></section>
 <section><h2>شكل الرد والأخطاء</h2><pre>{
   "data": {

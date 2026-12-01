@@ -39,7 +39,7 @@ from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
 from private_section import PrivateSection
-from api_service import APIUpstreamError, api_docs_html, create_api_router, derive_signing_secret, issue_api_key
+from api_service import APIInputError, APIUpstreamError, api_docs_html, create_api_router, derive_signing_secret, issue_api_key
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
@@ -5363,11 +5363,35 @@ async def _api_social_list_lookup(username, list_kind, limit):
     }
 
 
+def _api_is_supported_video_url(url):
+    value = str(url or "").strip()
+    return bool(value) and _extract_tiktok_video_url(value) == value
+
+
+async def _api_video_download(url):
+    if not _api_is_supported_video_url(url):
+        raise APIInputError("Unsupported TikTok video URL")
+    try:
+        media_url, _title = await asyncio.to_thread(_request_tiktok_video_details, url)
+        content = await asyncio.to_thread(_download_tiktok_media, media_url)
+    except _TikTokVideoDownloadError:
+        print("API public video download failed (TikTok source unavailable).", flush=True)
+        raise APIUpstreamError("Public TikTok video source unavailable") from None
+    except Exception as exc:
+        print(f"API public video download failed ({type(exc).__name__}).", flush=True)
+        raise APIUpstreamError("Public TikTok video source unavailable") from None
+    if not content or len(content) < 12 or content[4:8] != b"ftyp":
+        raise APIUpstreamError("TikTok source returned no usable MP4")
+    return content
+
+
 app = FastAPI(title="TikWahm Test Bot", lifespan=lifespan)
 app.include_router(create_api_router(
     signing_secret=API_SIGNING_SECRET,
     profile_lookup=_api_profile_lookup,
     social_list_lookup=_api_social_list_lookup,
+    video_download=_api_video_download,
+    video_url_validator=_api_is_supported_video_url,
 ))
 
 
