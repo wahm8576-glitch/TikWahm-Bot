@@ -61,14 +61,15 @@ class WelcomeMenuTests(unittest.TestCase):
         rows = keyboard.to_dict()["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
+            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["خدمة API 🔌"], ["تغيير اللغة 🌐"]],
         )
         self.assertEqual(
             [[button["callback_data"] for button in row] for row in rows],
-            [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
+            [["menu:private"], ["menu:search", "menu:download"], ["menu:api"], ["lang:choose"]],
         )
         self.assertEqual(bot._welcome_button_action("قسم البحث 🪐", "ar"), "search")
         self.assertEqual(bot._welcome_button_action("قسم التحميل ⬇️", "ar"), "download")
+        self.assertEqual(bot._welcome_button_action("خدمة API 🔌", "ar"), "api")
         self.assertEqual(bot._welcome_button_action("تغيير اللغة 🌐", "ar"), "change_language")
         self.assertEqual(bot._welcome_button_action("قسم البحث", "ar"), "search")
         self.assertIsNone(bot._welcome_button_action("تحميل الفيديو", "ar"))
@@ -94,8 +95,9 @@ class WelcomeMenuTests(unittest.TestCase):
         keyboard = bot._welcome_inline_keyboard("en")
         self.assertEqual(
             [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
-            [["Private Section 🔐"], ["Search Section 🪐", "Download Section ⬇️"], ["Change language 🌐"]],
+            [["Private Section 🔐"], ["Search Section 🪐", "Download Section ⬇️"], ["API Service 🔌"], ["Change language 🌐"]],
         )
+        self.assertEqual(bot._welcome_button_action("API Service 🔌", "en"), "api")
         self.assertEqual(
             bot._welcome_button_action("Change language 🌐", "en"), "change_language"
         )
@@ -135,7 +137,7 @@ class WelcomeMenuTests(unittest.TestCase):
         self.assertIsInstance(keyboard, bot.types.InlineKeyboardMarkup)
         self.assertEqual(
             [[button["text"] for button in row] for row in keyboard.to_dict()["inline_keyboard"]],
-            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
+            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["خدمة API 🔌"], ["تغيير اللغة 🌐"]],
         )
 
     def test_rich_sender_serializes_inline_keyboard_separately(self):
