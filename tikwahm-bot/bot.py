@@ -5368,14 +5368,31 @@ def _api_is_supported_video_url(url):
     return bool(value) and _extract_tiktok_video_url(value) == value
 
 
-async def _api_video_download(url):
+async def _api_get_video_details(url):
     if not _api_is_supported_video_url(url):
         raise APIInputError("Unsupported TikTok video URL")
     try:
-        media_url, _title = await asyncio.to_thread(_request_tiktok_video_details, url)
+        return await asyncio.to_thread(_request_tiktok_video_details, url)
+    except _TikTokVideoDownloadError:
+        print("API public video lookup failed (TikTok source unavailable).", flush=True)
+        raise APIUpstreamError("Public TikTok video source unavailable") from None
+    except Exception as exc:
+        print(f"API public video lookup failed ({type(exc).__name__}).", flush=True)
+        raise APIUpstreamError("Public TikTok video source unavailable") from None
+
+
+async def _api_video_metadata(url):
+    _media_url, title = await _api_get_video_details(url)
+    clean_title = str(title or "").strip()[:900] or None
+    return {"type": "video", "title": clean_title}
+
+
+async def _api_video_download(url):
+    media_url, _title = await _api_get_video_details(url)
+    try:
         content = await asyncio.to_thread(_download_tiktok_media, media_url)
     except _TikTokVideoDownloadError:
-        print("API public video download failed (TikTok source unavailable).", flush=True)
+        print("API public video download failed (TikTok CDN unavailable).", flush=True)
         raise APIUpstreamError("Public TikTok video source unavailable") from None
     except Exception as exc:
         print(f"API public video download failed ({type(exc).__name__}).", flush=True)
@@ -5392,6 +5409,7 @@ app.include_router(create_api_router(
     social_list_lookup=_api_social_list_lookup,
     video_download=_api_video_download,
     video_url_validator=_api_is_supported_video_url,
+    video_metadata_lookup=_api_video_metadata,
 ))
 
 

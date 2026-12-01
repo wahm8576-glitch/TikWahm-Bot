@@ -45,6 +45,7 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         self.profile_calls = []
         self.list_calls = []
         self.video_calls = []
+        self.metadata_calls = []
         video_bytes = b"\x00\x00\x00\x18ftypisom" + (b"x" * 32)
 
         async def profile_lookup(username):
@@ -78,6 +79,19 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
                 return b"not-an-mp4-file"
             return video_bytes
 
+        async def video_metadata(url):
+            self.metadata_calls.append(url)
+            if "sourcefail" in url:
+                raise api_service.APIUpstreamError("private source detail")
+            if "badtype" in url:
+                return {"type": "image", "title": "not a video"}
+            return {
+                "type": "video",
+                "title": "Public caption",
+                "media_url": "https://cdn.example.invalid/private-signed-url",
+                "session": "must-not-leak",
+            }
+
         self.app = FastAPI()
         self.app.include_router(api_service.create_api_router(
             self.secret,
@@ -85,6 +99,7 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
             social_lookup,
             video_download=video_download,
             video_url_validator=lambda url: bot._extract_tiktok_video_url(url) == url,
+            video_metadata_lookup=video_metadata,
         ))
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app),
@@ -192,6 +207,47 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bad_payload.status_code, 502)
 
+    async def test_video_metadata_requires_key_and_returns_only_public_allowlisted_fields(self):
+        payload = {"url": "https://www.tiktok.com/@demo/video/123456"}
+        unauthorized = await self.client.post("/api/v1/media/video/metadata", json=payload)
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(self.metadata_calls, [])
+
+        response = await self.client.post(
+            "/api/v1/media/video/metadata", json=payload, headers=self.headers
+        )
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["data"], {"type": "video", "title": "Public caption"})
+        self.assertEqual(result["meta"]["source"], "TikWahm public video source")
+        self.assertNotIn("cdn.example.invalid", response.text)
+        self.assertNotIn("must-not-leak", response.text)
+        self.assertEqual(self.metadata_calls, [payload["url"]])
+
+    async def test_video_metadata_rejects_invalid_urls_and_maps_source_failures(self):
+        invalid = await self.client.post(
+            "/api/v1/media/video/metadata",
+            json={"url": "https://example.com/video/123"},
+            headers=self.headers,
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.metadata_calls, [])
+
+        source_failure = await self.client.post(
+            "/api/v1/media/video/metadata",
+            json={"url": "https://www.tiktok.com/@sourcefail/video/123"},
+            headers=self.headers,
+        )
+        self.assertEqual(source_failure.status_code, 503)
+        self.assertNotIn("private source detail", source_failure.text)
+
+        invalid_type = await self.client.post(
+            "/api/v1/media/video/metadata",
+            json={"url": "https://www.tiktok.com/@badtype/video/123"},
+            headers=self.headers,
+        )
+        self.assertEqual(invalid_type.status_code, 502)
+
     async def test_invalid_key_is_rejected(self):
         response = await self.client.get(
             "/api/v1/profile/sample", headers={"X-API-Key": "invalid"}
@@ -220,11 +276,13 @@ class APIRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(security["name"], "X-API-Key")
         self.assertIn("/api/v1/search/accounts", schema["paths"])
         self.assertIn("/api/v1/media/video", schema["paths"])
+        self.assertIn("/api/v1/media/video/metadata", schema["paths"])
 
     async def test_docs_describe_supported_and_unsupported_media(self):
         docs = api_service.api_docs_html()
         self.assertIn("/api/v1/search/accounts?q=", docs)
         self.assertIn("/api/v1/media/video", docs)
+        self.assertIn("/api/v1/media/video/metadata", docs)
         self.assertIn("تنزيل الصور والستوري غير متاح", docs)
         self.assertIn("tikwahm-bot-new.onrender.com", docs)
 

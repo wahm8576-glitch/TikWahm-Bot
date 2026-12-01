@@ -186,6 +186,7 @@ def create_api_router(
     social_list_lookup: Callable[[str, str, int], Awaitable[dict]],
     video_download: Callable[[str], Awaitable[bytes]] | None = None,
     video_url_validator: Callable[[str], bool] | None = None,
+    video_metadata_lookup: Callable[[str], Awaitable[dict]] | None = None,
 ):
     """Build the API router around existing, allowlisted TikWahm data adapters."""
     router = APIRouter(prefix="/api/v1", tags=["TikWahm public data"])
@@ -247,6 +248,37 @@ def create_api_router(
         _claims=Depends(authenticated_claims),
     ):
         return await _get_social_response(username, "following", limit, social_list_lookup)
+
+    @router.post("/media/video/metadata", summary="Read public metadata for a TikTok video")
+    async def get_public_video_metadata(payload: VideoDownloadRequest, _claims=Depends(authenticated_claims)):
+        url = payload.url.strip()
+        if not _is_strict_tiktok_video_url(url, video_url_validator):
+            raise HTTPException(
+                status_code=400,
+                detail="Provide one supported public TikTok video URL.",
+            )
+        if video_metadata_lookup is None:
+            raise HTTPException(status_code=501, detail="Video metadata is not enabled in this API deployment.")
+        try:
+            metadata = await video_metadata_lookup(url)
+        except APIInputError:
+            raise HTTPException(status_code=400, detail="Provide one supported public TikTok video URL.") from None
+        except APIUpstreamError:
+            raise HTTPException(status_code=503, detail="The public TikTok video source is temporarily unavailable.") from None
+        if not isinstance(metadata, dict) or metadata.get("type") != "video":
+            raise HTTPException(status_code=502, detail="The source returned no usable public video metadata.")
+        title = metadata.get("title")
+        if title is not None and not isinstance(title, str):
+            raise HTTPException(status_code=502, detail="The source returned invalid public video metadata.")
+        return {
+            "data": {"type": "video", "title": title.strip()[:900] if title else None},
+            "meta": {
+                "api_version": "v1",
+                "source": "TikWahm public video source",
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "notice": "Only the public video type and title are returned; media URLs are not exposed.",
+            },
+        }
 
     @router.post("/media/video", summary="Download a public TikTok video", responses={200: {"content": {"video/mp4": {"schema": {"type": "string", "format": "binary"}}}}})
     async def download_public_video(payload: VideoDownloadRequest, _claims=Depends(authenticated_claims)):
@@ -349,9 +381,10 @@ h1,h2,h3{line-height:1.3}h1{color:var(--mint);font-size:1.8rem}h2{color:var(--bl
 <div class="card"><h3><code>GET /api/v1/search/accounts?q=...</code></h3><p>ابحث عن حساب عام بكتابة اسم المستخدم أو رابط صفحة TikTok العامة.</p></div>
 <div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>أول ٣ متابعين متاحين للعامة كحد أقصى.</p></div>
 <div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>أول ٣ حسابات ظاهرة في قائمة «يتابع» كحد أقصى.</p></div>
+<div class="card"><h3><code>POST /api/v1/media/video/metadata</code></h3><p>يستقبل رابط فيديو عام ويعيد نوعه وعنوانه/وصفه فقط كـJSON؛ لا يكشف رابط CDN.</p></div>
 <div class="card"><h3><code>POST /api/v1/media/video</code></h3><p>نزّل فيديو TikTok عام عبر تدفق التنزيل الموجود في البوت؛ استجابة MP4 حتى ٤٧ MiB.</p></div></div>
-<p>الحسابات الخاصة، بيانات الأمان/الموقع، وأدوات إدارة الحساب غير مشمولة. تنزيل الصور والستوري غير متاح في النسخة الحالية؛ لا يُقبل إلا رابط فيديو TikTok مدعوم. توثيق تفاعلي: <a href="/docs">/docs</a> · مخطط OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
-<div class="en"><h2>Available routes</h2><div class="grid"><div class="card"><h3><code>GET /api/v1/profile/{username}</code></h3><p>Allowlisted public fields: name, username, follower/following/like counts, public account ID, language, account type, and source timestamps.</p></div><div class="card"><h3><code>GET /api/v1/search/accounts?q=...</code></h3><p>Look up one public account by username or public TikTok profile URL.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>Up to the first three publicly available followers.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>Up to the first three entries in the public following list.</p></div><div class="card"><h3><code>POST /api/v1/media/video</code></h3><p>Download a public TikTok video through the bot's existing flow; MP4 response up to 47 MiB.</p></div></div><p>Not in this pilot: private-account/security or inferred location data, account-management actions, photo downloads, and Stories. Interactive docs: <a href="/docs">/docs</a> · OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p></div></section>
+<p>بيانات المنشور المتاحة من المصدر حاليًا مقتصرة على النوع والعنوان؛ لا يوجد مسار لخلاصة المنشورات أو الريبوستات. الحسابات الخاصة، بيانات الأمان/الموقع، وأدوات إدارة الحساب غير مشمولة. تنزيل الصور والستوري غير متاح في النسخة الحالية. توثيق تفاعلي: <a href="/docs">/docs</a> · مخطط OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
+<div class="en"><h2>Available routes</h2><div class="grid"><div class="card"><h3><code>GET /api/v1/profile/{username}</code></h3><p>Allowlisted public fields: name, username, follower/following/like counts, public account ID, language, account type, and source timestamps.</p></div><div class="card"><h3><code>GET /api/v1/search/accounts?q=...</code></h3><p>Look up one public account by username or public TikTok profile URL.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/followers?limit=3</code></h3><p>Up to the first three publicly available followers.</p></div><div class="card"><h3><code>GET /api/v1/profile/{username}/following?limit=3</code></h3><p>Up to the first three entries in the public following list.</p></div><div class="card"><h3><code>POST /api/v1/media/video/metadata</code></h3><p>Return only the public video type and title as JSON; no CDN media URL is exposed.</p></div><div class="card"><h3><code>POST /api/v1/media/video</code></h3><p>Download a public TikTok video through the bot's existing flow; MP4 response up to 47 MiB.</p></div></div><p>Current post metadata is limited to video type and title; there is no post feed or repost route. Not in this pilot: private-account/security or inferred location data, account-management actions, photo downloads, and Stories. Interactive docs: <a href="/docs">/docs</a> · OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p></div></section>
 <section><h2>نماذج استخدام بلغات برمجة شائعة</h2><p>عنوان خدمة الاختبار هو <code>https://tikwahm-bot-new.onrender.com</code>؛ استبدل <code>YOUR_API_HOST</code> به في الأمثلة، وضع مفتاحك في متغير البيئة.</p>
 <h3>cURL / Bash</h3><pre>curl --fail-with-body 'https://YOUR_API_HOST/api/v1/search/accounts?q=koriskdzhec' \
   -H "X-API-Key: $TIKWAHM_API_KEY"</pre>
@@ -426,6 +459,17 @@ response = requests.post(
 )
 response.raise_for_status()
 Path("video.mp4").write_bytes(response.content)</pre>
+<h3>بيانات المنشور فقط: cURL / Bash</h3><pre>curl --fail-with-body -X POST "https://tikwahm-bot-new.onrender.com/api/v1/media/video/metadata" \
+  -H "X-API-Key: $TIKWAHM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"url":"https://www.tiktok.com/@creator/video/1234567890"}'</pre>
+<h3>بيانات المنشور فقط: Python</h3><pre>response = requests.post(
+    "https://tikwahm-bot-new.onrender.com/api/v1/media/video/metadata",
+    headers={"X-API-Key": os.environ["TIKWAHM_API_KEY"]},
+    json={"url": "https://www.tiktok.com/@creator/video/1234567890"},
+    timeout=30,
+)
+response.raise_for_status()
+print(response.json()["data"])  # {"type": "video", "title": "..."}</pre>
 <h3>تنزيل الفيديو: JavaScript (Node.js)</h3><pre>import { writeFile } from "node:fs/promises";
 
 const response = await fetch("https://tikwahm-bot-new.onrender.com/api/v1/media/video", {
