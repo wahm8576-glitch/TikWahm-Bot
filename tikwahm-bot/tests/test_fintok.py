@@ -47,7 +47,7 @@ class FinTokFormattingTests(unittest.TestCase):
         )
         self.assertEqual(result["avatar_url"], self.profile["profile"])
         self.assertEqual(result["username"], "exact_user")
-        self.assertEqual(result["original_country"], "كندا — Canada 🇨🇦 — المصدر: FinTok")
+        self.assertEqual(result["original_country"], "كندا — Canada 🇨🇦")
         combined = f'{result["text"]}\n{result["markdown"]}'
         expected_labels = [
             "يتابع", "المتابعون", "الإعجابات", "معرّف المستخدم", "نوع الحساب",
@@ -61,7 +61,7 @@ class FinTokFormattingTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         for value in (
             "1.23K", "56.79K", "987.65K", "9007199254740993", "عام (Public Account)",
-            "الولايات المتحدة — United States 🇺🇸 — المصدر: FinTok",
+            "الولايات المتحدة — United States 🇺🇸",
             "الإنجليزية (en-US)", "03/07/2021, 04:05:06 PM", "11/29/2024, 09:08:07 AM",
             "Google, Facebook", "نعم", "لا",
         ):
@@ -69,11 +69,19 @@ class FinTokFormattingTests(unittest.TestCase):
         self.assertNotIn("Yes", combined)
         self.assertNotIn("No", combined)
         self.assertNotIn("Canada", combined)
-        self.assertIn("لم يُتحقق من صحتها", combined)
+        self.assertNotIn("FinTok", combined)
+        self.assertNotIn("المصدر", combined)
+        self.assertNotIn("لم يُتحقق", combined)
         self.assertIn("**Exact Display Name**", result["markdown"])
         table_lines = [line for line in result["markdown"].splitlines() if line.startswith("|")]
         self.assertEqual(len(table_lines), 21)  # header, separator, and nineteen field rows
         self.assertTrue(all(line.count("|") == 3 for line in table_lines))
+
+    def test_region_formatter_strips_legacy_source_label_without_changing_country(self):
+        self.assertEqual(
+            bot._fintok_region("كندا — Canada 🇨🇦 — المصدر: FinTok"),
+            "كندا — Canada 🇨🇦",
+        )
 
     def test_private_accounts_and_missing_fields_are_not_fabricated(self):
         profile = {"fullname": "Only Name", "username": "sparse_user", "profile": "", "private": True}

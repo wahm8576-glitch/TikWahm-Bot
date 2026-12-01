@@ -69,7 +69,9 @@ class ProxyRotationTests(unittest.TestCase):
         with patch.object(bot, "_fetch_once_through_proxy", fail_every_source):
             for _ in range(4):
                 result = self.arun(bot.fetch_data_from_fintok("public_test_account"))
-                self.assertIn("مواقع FinTok الثلاثة", result)
+                self.assertIn("تعذر الاتصال بالمواقع المتاحة", result)
+                self.assertNotIn("FinTok", result)
+                self.assertNotIn("المصدر", result)
         expected_pairs = [
             (f"proxy-{proxy_index % 10}", origin)
             for proxy_index in range(12)
@@ -235,11 +237,13 @@ class FinTokRequestTests(unittest.TestCase):
         self.assertIn("المتابعون | 8.83K", result["text"])
         self.assertIn("الإعجابات | 1.95K", result["text"])
         self.assertIn("نوع الحساب | عام (Public Account)", result["text"])
-        self.assertIn("المنطقة النشطة | إيطاليا — Italy 🇮🇹 — المصدر: FinTok", result["text"])
+        self.assertIn("المنطقة النشطة | إيطاليا — Italy 🇮🇹", result["text"])
         self.assertEqual(
             result["original_country"],
-            "المملكة العربية السعودية — Saudi Arabia 🇸🇦 — المصدر: FinTok",
+            "المملكة العربية السعودية — Saudi Arabia 🇸🇦",
         )
+        self.assertNotIn("FinTok", result["text"])
+        self.assertNotIn("المصدر", result["text"])
         self.assertNotIn("منطقة التسجيل", result["text"])
         self.assertNotIn("Saudi Arabia", result["text"])
         self.assertIn("اللغة | العربية (Arabic)", result["text"])

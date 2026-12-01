@@ -285,7 +285,12 @@ class SearchControlsTests(unittest.TestCase):
 
         send_photo.assert_awaited_once()
         self.assertEqual(send_photo.await_args.kwargs["photo"], "https://flagcdn.com/w160/ca.png")
-        self.assertIn("كندا", send_photo.await_args.kwargs["caption"])
+        self.assertEqual(
+            send_photo.await_args.kwargs["caption"],
+            "دولة الحساب الأصلية:\nكندا — Canada 🇨🇦",
+        )
+        self.assertNotIn("FinTok", send_photo.await_args.kwargs["caption"])
+        self.assertNotIn("المصدر", send_photo.await_args.kwargs["caption"])
         self.assertNotIn("lookup", send_photo.await_args.kwargs["caption"])
 
     def test_paid_country_button_displays_terms_before_any_invoice(self):
@@ -313,6 +318,9 @@ class SearchControlsTests(unittest.TestCase):
         self.assertIn("يتجدد تلقائيًا", send_message.await_args.kwargs["text"])
         self.assertIn("القوائم الكاملة", send_message.await_args.kwargs["text"])
         self.assertIn("لا يوجد اشتراك أو خصم منفصل للقوائم", send_message.await_args.kwargs["text"])
+        self.assertNotIn("FinTok", send_message.await_args.kwargs["text"])
+        self.assertNotIn("المصدر", send_message.await_args.kwargs["text"])
+        self.assertNotIn("دقيقة أو مؤكدة", send_message.await_args.kwargs["text"])
         self.assertEqual(
             send_message.await_args.kwargs["reply_markup"].keyboard[0][0].text,
             "أوافق على الشروط وأتابع",

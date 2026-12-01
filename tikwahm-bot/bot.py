@@ -465,8 +465,7 @@ def format_tikip_result(username: str, raw_text: str) -> str:
         output.extend(["", first_section, "", "البيان | القيمة"])
     if profile_values:
         for field in profile_values:
-            source_note = " (بحسب المصدر)" if field == "country" else ""
-            output.append(f"{FIELD_NAMES_AR[field]} | {fields[field]}{source_note}")
+            output.append(f"{FIELD_NAMES_AR[field]} | {fields[field]}")
 
     if stats_values:
         if profile_values:
@@ -625,6 +624,12 @@ def _fintok_region(value):
     if value is None or value == "":
         return None
     value = str(value).strip()
+    value = re.sub(
+        r"(?i)\s*(?:[—–|]\s*)?(?:source|المصدر)\s*:\s*.*$", "", value
+    ).strip(" —–|")
+    value = re.sub(
+        r"(?i)\s*(?:[—–|]\s*)?(?:according to\s+)?fintok\b.*$", "", value
+    ).strip(" —–|")
     key = value.casefold()
     country = next(
         (name for name in sorted(COUNTRY_FLAGS, key=len, reverse=True)
@@ -639,8 +644,6 @@ def _fintok_region(value):
         value = f"{arabic_name} — {value}"
     if flag and flag not in value:
         value = f"{value} {flag}"
-    if "fintok" not in value.casefold():
-        value = f"{value} — المصدر: FinTok"
     return value
 
 
@@ -731,7 +734,6 @@ def format_fintok_result(username, profile, active_region, registered_region, se
         ("حالة تعدد الأجهزة", _fintok_display_value(status.get("is_most_device"))),
         ("حساب مؤسسة", _fintok_display_value(status.get("is_org_account"))),
     ] if account else []
-    note = "المعلومات الإقليمية وبيانات الأمان بحسب FinTok ولم يُتحقق من صحتها."
     plain = [name, f"@{handle}", "البيان | القيمة"]
     table = ["| البيان | القيمة |", "| --- | --- |"]
     rows = basic + info + security_rows
@@ -741,7 +743,6 @@ def format_fintok_result(username, profile, active_region, registered_region, se
         value = str(value)
         plain.append(f"{label} | {value}")
         table.append(f"| {_escape_markdown(label)} | {_escape_markdown(value)} |")
-    plain.append(note)
 
     avatar_url = str(profile.get("profile") or "")
     parsed = urlparse(avatar_url)
@@ -753,7 +754,7 @@ def format_fintok_result(username, profile, active_region, registered_region, se
     rich = []
     if avatar_url:
         rich.append(f"![صورة الملف]({quote(avatar_url, safe=':/?&=%@,+-_.~')})")
-    rich.extend([f"**{_escape_markdown(name)}** · `@{handle}`", "\n".join(table), _escape_markdown(note)])
+    rich.extend([f"**{_escape_markdown(name)}** · `@{handle}`", "\n".join(table)])
     return {
         "text": "\n".join(plain),
         "markdown": "\n\n".join(rich),
@@ -920,8 +921,7 @@ _PROVIDER_DENIAL_MARKERS = (
     "robot check",
 )
 _PROVIDER_RESTRICTION_MESSAGE = (
-    "تعذّر جلب البيانات من مواقع FinTok الثلاثة عبر البروكسيات المتاحة. "
-    "جرّب البحث مرة أخرى لاحقًا."
+    "تعذّر إكمال البحث الآن. جرّب مرة أخرى لاحقًا."
 )
 
 
@@ -1041,7 +1041,7 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None, origin=
         payload_text = json.dumps(profile_payload, ensure_ascii=False).casefold()
         if any(marker in payload_text for marker in _PROVIDER_DENIAL_MARKERS):
             raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
-        raise _FinTokNoData(message or "لم يعثر المصدر على بيانات عامة للحساب.")
+        raise _FinTokNoData(message or "لم يعثر على بيانات عامة للحساب.")
     security_text = json.dumps(security_payload, ensure_ascii=False).casefold()
     if any(marker in security_text for marker in _PROVIDER_DENIAL_MARKERS):
         raise _FinTokRequestRejected(_PROVIDER_RESTRICTION_MESSAGE)
@@ -1143,8 +1143,8 @@ async def fetch_data_from_fintok(username: str, progress=None):
     if "rejected" in failures:
         return _PROVIDER_RESTRICTION_MESSAGE
     if "timeout" in failures:
-        return "انتهت مهلة البحث عبر مواقع FinTok الثلاثة والبروكسيات المتاحة. حاول مرة أخرى لاحقًا."
-    return "تعذر الاتصال بمواقع FinTok الثلاثة عبر البروكسيات المتاحة. حاول مرة أخرى لاحقًا."
+        return "انتهت مهلة البحث عبر المواقع المتاحة. حاول مرة أخرى لاحقًا."
+    return "تعذر الاتصال بالمواقع المتاحة. حاول مرة أخرى لاحقًا."
 
 
 def _arabic_digits(value) -> str:
@@ -2055,7 +2055,7 @@ def _download_tiktok_media(media_url, control=None):
             if headers else ""
         )
         if content_type and not content_type.startswith("video/") and content_type != "application/octet-stream":
-            raise _TikTokVideoDownloadError("المصدر لم يُرجع ملف فيديو صالحًا.")
+            raise _TikTokVideoDownloadError("لم يتم استلام ملف فيديو صالح.")
         content_length = headers.get("Content-Length") if headers else None
         try:
             total_bytes = int(content_length) if content_length else None
@@ -2091,7 +2091,7 @@ def _download_tiktok_media(media_url, control=None):
         if control and control.snapshot()["cancelled"]:
             raise _TikTokDownloadCancelled() from exc
         raise _TikTokVideoDownloadError(
-            "تعذر تنزيل ملف الفيديو من المصدر الآن. أعد المحاولة لاحقًا."
+            "تعذر تنزيل ملف الفيديو الآن. أعد المحاولة لاحقًا."
         ) from exc
     finally:
         if control and response is not None:
@@ -4363,7 +4363,7 @@ def _render_bridgly_list_image(username, users, list_kind, thumbnails, locked_co
             radius=24, fill="#ffffff", outline="#d9e3ea", width=2,
         )
         draw.text((width - padding * 2, padding + header_height + 42),
-                  "لم يُعد المصدر أسماءً لهذه القائمة.", font=regular,
+                  "لم تظهر أسماء لهذه القائمة.", font=regular,
                   fill="#526a79", anchor="rt", direction="rtl", language="ar")
     else:
         for index, user in enumerate(display_rows):
@@ -4558,7 +4558,7 @@ def _format_bridgly_list_text(username, users, list_kind, locked_count=0):
     if locked_count:
         lines.append("\nالخانات المقفلة مواضع توضيحية وليست بيانات متابعين حقيقية.")
     if not entries:
-        lines.append("لم يُعد المصدر أسماءً لهذه القائمة.")
+        lines.append("لم تظهر أسماء لهذه القائمة.")
     return "\n".join(lines)
 
 
@@ -4616,7 +4616,7 @@ def _format_bridgly_list_rich_message(username, users, list_kind):
         if index < len(entries) - 1:
             blocks.append(types.InputRichBlockDivider())
     if not entries:
-        blocks.append(types.InputRichBlockParagraph(text="لم يُعد المصدر أسماءً لهذه القائمة."))
+        blocks.append(types.InputRichBlockParagraph(text="لم تظهر أسماء لهذه القائمة."))
     return types.InputRichMessage(blocks=blocks, is_rtl=True)
 
 
@@ -4879,9 +4879,8 @@ def _country_terms_text(price=None):
         "مدة الاشتراك المتكرر إلى أيام أو ساعات أو دقائق. يبقى الوصول متاحًا حتى "
         "نهاية الفترة المدفوعة.\n"
         + price_line
-        + "بيانات الدولة مصدرها FinTok وقد لا تكون دقيقة أو مؤكدة. "
-        "اضغط «أوافق على الشروط وأتابع» للمتابعة إلى رابط الدفع.\n"
-        "إدارة التجديد: /subscription و /cancel_subscription. للدعم: /support."
+        + "اضغط «أوافق على الشروط وأتابع» للمتابعة إلى رابط الدفع.\n"
+        + "إدارة التجديد: /subscription و /cancel_subscription. للدعم: /support."
     )
 
 
@@ -4910,10 +4909,10 @@ def _country_delivery_chat_id(call, user_id):
 
 
 async def _send_original_country_photo(chat_id, lookup):
-    country = str(lookup.get("country") or "").strip()
+    country = _fintok_region(lookup.get("country")) or ""
     if not country:
         return False
-    caption = f"دولة الحساب الأصلية بحسب FinTok:\n{country}"
+    caption = f"دولة الحساب الأصلية:\n{country}"
     flag_url = _country_flag_png_url(country)
     if flag_url:
         try:

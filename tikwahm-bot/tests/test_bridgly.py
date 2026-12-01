@@ -330,10 +330,11 @@ class BridglyListTests(unittest.TestCase):
 
     def test_empty_list_does_not_claim_account_follows_nobody(self):
         text = bot._format_bridgly_list_text("menharef", [], "following")
-        self.assertIn("لم يُعد المصدر أسماءً لهذه القائمة", text)
+        self.assertEqual(text.splitlines()[-1], "لم تظهر أسماء لهذه القائمة.")
+        self.assertNotIn("المصدر", text)
         self.assertNotIn("لا يتابع أحدًا", text)
         rich = bot._format_bridgly_list_rich_message("menharef", [], "following")
-        self.assertEqual(rich.blocks[-1].text, "لم يُعد المصدر أسماءً لهذه القائمة.")
+        self.assertEqual(rich.blocks[-1].text, "لم تظهر أسماء لهذه القائمة.")
 
     def test_successful_results_are_cached_and_concurrent_requests_coalesced_per_direction(self):
         calls = []
