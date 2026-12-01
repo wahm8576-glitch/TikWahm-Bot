@@ -183,11 +183,11 @@ class TikTokVideoDownloadTests(unittest.TestCase):
         rows = reply_markup["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in rows],
-            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["تغيير اللغة 🌐"]],
+            [["القسم الخاص 🔐"], ["قسم البحث 🪐", "قسم التحميل ⬇️"], ["خدمة API 🔌"], ["تغيير اللغة 🌐"]],
         )
         self.assertEqual(
             [[button["callback_data"] for button in row] for row in rows],
-            [["menu:private"], ["menu:search", "menu:download"], ["lang:choose"]],
+            [["menu:private"], ["menu:search", "menu:download"], ["menu:api"], ["lang:choose"]],
         )
 
     def test_download_section_keeps_photos_stories_then_video_then_back(self):

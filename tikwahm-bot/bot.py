@@ -39,11 +39,13 @@ from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
 from private_section import PrivateSection
+from api_service import APIUpstreamError, api_docs_html, create_api_router, derive_signing_secret, issue_api_key
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 bot = AsyncTeleBot(BOT_TOKEN)
+API_SIGNING_SECRET = derive_signing_secret(BOT_TOKEN)
 
 
 def _constant_time_text_compare(left, right):
@@ -696,6 +698,67 @@ def _inline_public_profile(username, profile):
     return "\n".join(lines)
 
 
+def _api_public_profile(username, profile):
+    """Return a deliberately small public allowlist; never copy the raw upstream object."""
+    profile = profile if isinstance(profile, dict) else {}
+    handle = normalize_username(str(profile.get("username") or username)) or username
+
+    def safe_text(field, limit):
+        value = profile.get(field)
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            return None
+        text = str(value).strip()
+        return text[:limit] if text else None
+
+    def safe_metric(field):
+        value = profile.get(field)
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int) and value >= 0:
+            return value
+        if isinstance(value, float) and math.isfinite(value) and value >= 0:
+            return int(value) if value.is_integer() else str(value)
+        if isinstance(value, str):
+            value = value.strip()
+            if not value or len(value) > 32:
+                return None
+            if value.isdigit():
+                number = int(value)
+                return number if number <= 9_007_199_254_740_991 else value
+            return value
+        return None
+
+    private_value = profile.get("private")
+    if isinstance(private_value, bool):
+        account_type = "private" if private_value else "public"
+    elif private_value in (0, 1, "0", "1"):
+        account_type = "private" if str(private_value) == "1" else "public"
+    elif isinstance(private_value, str) and private_value.casefold() in {"true", "false", "private", "public"}:
+        account_type = "private" if private_value.casefold() in {"true", "private"} else "public"
+    else:
+        account_type = None
+
+    user_id = safe_text("userid", 32)
+    if user_id and not user_id.isdigit():
+        user_id = None
+    avatar_url = str(profile.get("profile") or "")
+    if not _is_allowed_tiktok_avatar_url(avatar_url):
+        avatar_url = ""
+    return {
+        "username": handle,
+        "display_name": safe_text("fullname", 100),
+        "followers": safe_metric("followers"),
+        "following": safe_metric("following"),
+        "likes": safe_metric("likes"),
+        "user_id": user_id,
+        "account_type": account_type,
+        "language": safe_text("language", 32),
+        "created_time": safe_text("created_time", 80),
+        "last_change_name": safe_text("last_change_name", 80),
+        "avatar_url": avatar_url or None,
+    }
+
+
 def format_fintok_result(username, profile, active_region, registered_region, security):
     """Preserve the labels, values and order displayed by FinTok's profile page."""
     profile = profile if isinstance(profile, dict) else {}
@@ -1067,6 +1130,7 @@ async def _fetch_once_through_proxy(username: str, proxy, progress=None, origin=
     result = format_fintok_result(username, profile, active_region, registered_region, security)
     result["user_id"] = str(uid)
     result["inline_public"] = _inline_public_profile(username, profile)
+    result["api_public"] = _api_public_profile(username, profile)
     return result
 
 
@@ -2481,6 +2545,7 @@ _WELCOME_COPY = {
         "private": "القسم الخاص 🔐",
         "search": "قسم البحث 🪐",
         "download": "قسم التحميل ⬇️",
+        "api": "خدمة API 🔌",
         "change_language": "تغيير اللغة 🌐",
     },
     "en": {
@@ -2496,6 +2561,7 @@ _WELCOME_COPY = {
         "private": "Private Section 🔐",
         "search": "Search Section 🪐",
         "download": "Download Section ⬇️",
+        "api": "API Service 🔌",
         "change_language": "Change language 🌐",
     },
 }
@@ -2590,6 +2656,9 @@ def _welcome_inline_keyboard(language):
         types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
         types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
     )
+    keyboard.row(types.InlineKeyboardButton(
+        copy["api"], callback_data="menu:api"
+    ))
     # زر تغيير اللغة في صف مستقل أسفل القائمة.
     keyboard.row(types.InlineKeyboardButton(
         copy["change_language"], callback_data="lang:choose"
@@ -2624,7 +2693,7 @@ async def _remove_legacy_reply_keyboard(chat_id):
 def _welcome_button_action(text, language):
     language = language if language in _WELCOME_COPY else "ar"
     text = str(text or "").strip()
-    for action in ("private", "search", "download", "change_language"):
+    for action in ("private", "search", "download", "api", "change_language"):
         label = _WELCOME_COPY[language][action]
         if text in {label, label.rsplit(" ", 1)[0]}:
             return action
@@ -2716,6 +2785,67 @@ async def _send_language_picker(chat_id, user, reply_to_message_id=None):
 PRIVATE_SECTION = PrivateSection(bot, types, _send_rich_menu, _user_language)
 
 
+def _api_docs_url():
+    public_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not public_url:
+        return ""
+    parsed = urlparse(public_url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return ""
+    return public_url + "/api"
+
+
+def _api_menu_keyboard(language):
+    language = language if language in _WELCOME_COPY else "ar"
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.row(types.InlineKeyboardButton(
+        "إنشاء مفتاح API 🔑" if language == "ar" else "Generate API Key 🔑",
+        callback_data="api:key",
+    ))
+    docs_url = _api_docs_url()
+    if docs_url:
+        markup.row(types.InlineKeyboardButton(
+            "دليل المطور والأمثلة" if language == "ar" else "Developer docs & examples",
+            url=docs_url,
+        ))
+    else:
+        markup.row(types.InlineKeyboardButton(
+            "رابط التوثيق" if language == "ar" else "API docs",
+            callback_data="api:docs",
+        ))
+    markup.row(types.InlineKeyboardButton(
+        "رجوع" if language == "ar" else "Back", callback_data="menu:home"
+    ))
+    return markup
+
+
+async def _send_api_menu(chat_id, user, reply_to_message_id=None):
+    language = _user_language(user)
+    docs_url = _api_docs_url()
+    if language == "en":
+        text = (
+            "TikWahm Public Data API (beta)\n"
+            "Read public profiles and up to 3 visible followers/following entries. "
+            "Every data request needs an API key; 10 requests per minute per key. "
+            "Keys expire after 24 hours. Private account tools and sensitive fields are not exposed.\n\n"
+            + (f"Docs: {docs_url}" if docs_url else "Developer docs appear after the test service is deployed.")
+        )
+    else:
+        text = (
+            "واجهة TikWahm API للبيانات العامة (تجريبية)\n"
+            "تتيح الملف العام وأول ٣ عناصر ظاهرة من المتابعين/الذين يتابعهم الحساب. "
+            "كل طلب بيانات يحتاج مفتاحًا؛ الحد ١٠ طلبات في الدقيقة لكل مفتاح، وصلاحيته ٢٤ ساعة. "
+            "لا نعرض أدوات الحساب الخاص أو الحقول الحساسة.\n\n"
+            + (f"التوثيق والأمثلة: {docs_url}" if docs_url else "يظهر رابط التوثيق بعد نشر الخدمة التجريبية.")
+        )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=_api_menu_keyboard(language),
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
 # ===== محتوى زري «القسم الخاص» و«قسم البحث» والانتقال إلى قسم التحميل =====
 async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
     language = _user_language(user)
@@ -2733,6 +2863,9 @@ async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
             _download_rich_message(language),
             reply_to_message_id=reply_to_message_id,
         )
+        return
+    if action == "api":
+        await _send_api_menu(chat_id, user, reply_to_message_id)
         return
 
     if language == "en":
@@ -2788,6 +2921,60 @@ async def menu_section_callback(call):
         action,
         reply_to_message_id=getattr(message, "message_id", None),
     )
+
+
+@bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("api:")))
+async def api_menu_callback(call):
+    action = (call.data or "").removeprefix("api:")
+    user = getattr(call, "from_user", None)
+    message = call.message
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    language = _user_language(user)
+    if action == "key":
+        if getattr(getattr(message, "chat", None), "type", None) != "private":
+            await bot.answer_callback_query(
+                call.id,
+                text="أنشئ المفتاح في المحادثة الخاصة مع البوت." if language == "ar" else "Generate keys in a private chat with the bot.",
+                show_alert=True,
+            )
+            return
+        user_id = getattr(user, "id", None)
+        try:
+            api_key, expires_at = issue_api_key(user_id, API_SIGNING_SECRET)
+        except ValueError:
+            await bot.answer_callback_query(call.id, text="تعذر إنشاء المفتاح.", show_alert=True)
+            return
+        await bot.answer_callback_query(call.id)
+        expiry_text = datetime.fromtimestamp(expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        docs_url = _api_docs_url()
+        if language == "en":
+            text = (
+                "Your one-day TikWahm API key (shown once):\n\n"
+                f"{api_key}\n\n"
+                f"Header: X-API-Key: {api_key}\n"
+                f"Expires: {expiry_text}\n"
+                + (f"Docs: {docs_url}" if docs_url else "Docs will be available after deployment.")
+                + "\nKeep this key private. Pilot keys cannot be revoked immediately."
+            )
+        else:
+            text = (
+                "مفتاح TikWahm API صالح لمدة ٢٤ ساعة (يظهر مرة واحدة):\n\n"
+                f"{api_key}\n\n"
+                f"الترويسة: X-API-Key: {api_key}\n"
+                f"ينتهي: {expiry_text}\n"
+                + (f"التوثيق: {docs_url}" if docs_url else "سيظهر رابط التوثيق بعد النشر.")
+                + "\nاحتفظ به سرًا. مفاتيح النسخة التجريبية لا يمكن إلغاؤها فورًا."
+            )
+        await bot.send_message(chat_id=chat_id, text=text)
+        return
+    await bot.answer_callback_query(call.id)
+    docs_url = _api_docs_url()
+    text = (
+        f"Developer documentation: {docs_url}" if language == "en" and docs_url
+        else f"توثيق المطور: {docs_url}" if docs_url
+        else "سيظهر رابط التوثيق بعد نشر الخدمة التجريبية."
+    )
+    await bot.send_message(chat_id=chat_id, text=text)
 
 
 # ===== معالج زر تغيير اللغة وخياري العربية والإنجليزية =====
@@ -5016,7 +5203,79 @@ async def _test_proxy_connection(proxy):
     return await asyncio.to_thread(check)
 
 
+async def _api_profile_lookup(username):
+    result, task, cache_hit = _get_or_start_lookup(username)
+    if task is not None:
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(task), timeout=MAX_LOOKUP_SECONDS * len(SOCIAL_SITE_ORIGINS) + 5
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            raise APIUpstreamError("Profile lookup timed out") from None
+        except Exception:
+            raise APIUpstreamError("Profile lookup failed") from None
+    if not isinstance(result, dict) or not isinstance(result.get("api_public"), dict):
+        raise APIUpstreamError("No allowlisted public profile was returned")
+    return {
+        "data": dict(result["api_public"]),
+        "source": "FinTok public profile",
+        "cache_hit": bool(cache_hit),
+    }
+
+
+async def _api_social_list_lookup(username, list_kind, limit):
+    profile_result = await _api_profile_lookup(username)
+    user_id = profile_result["data"].get("user_id")
+    if not user_id:
+        raise APIUpstreamError("The public profile has no usable ID")
+    try:
+        users = await _get_site_social_list(username, list_kind, limit, user_id)
+        source = "TikWahm public-list sources"
+    except Exception as site_error:
+        if not BRIDGLY_API_KEY:
+            raise APIUpstreamError("Public list source unavailable") from None
+        try:
+            users = await _get_bridgly_social_list(username, list_kind, limit)
+            source = "Bridgly public-list source"
+        except Exception as fallback_error:
+            print(
+                f"API public {list_kind} lookup failed "
+                f"({type(site_error).__name__}; {type(fallback_error).__name__}).",
+                flush=True,
+            )
+            raise APIUpstreamError("Public list source unavailable") from None
+    if not isinstance(users, list):
+        raise APIUpstreamError("Invalid public list response")
+    safe_users = []
+    for user in users[:limit]:
+        if not isinstance(user, dict):
+            continue
+        avatar_url = str(user.get("avatar_url") or "")
+        if not _is_allowed_tiktok_avatar_url(avatar_url):
+            avatar_url = ""
+        safe_users.append({
+            "username": str(user.get("handle") or "")[:64],
+            "display_name": str(user.get("nickname") or "")[:100],
+            "avatar_url": avatar_url[:500] or None,
+        })
+    return {
+        "data": safe_users,
+        "source": source,
+        "cache_hit": False,
+    }
+
+
 app = FastAPI(title="TikWahm Test Bot", lifespan=lifespan)
+app.include_router(create_api_router(
+    signing_secret=API_SIGNING_SECRET,
+    profile_lookup=_api_profile_lookup,
+    social_list_lookup=_api_social_list_lookup,
+))
+
+
+@app.get("/api", response_class=HTMLResponse, include_in_schema=False)
+async def api_documentation():
+    return api_docs_html()
 
 
 from proxy_admin import build_password_hash, build_proxy_admin_router
