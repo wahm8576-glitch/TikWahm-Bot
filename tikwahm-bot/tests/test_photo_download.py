@@ -56,15 +56,18 @@ def image_bytes():
 class TikTokPhotoDownloadTests(unittest.TestCase):
     def setUp(self):
         self.saved = (bot._TIKTOK_PHOTO_PENDING, bot._TIKTOK_DOWNLOAD_PENDING,
-                      bot._TIKTOK_DOWNLOAD_ACTIVE, bot._USER_LANGUAGE_OVERRIDES)
+                      bot._TIKTOK_STORY_PENDING, bot._TIKTOK_DOWNLOAD_ACTIVE,
+                      bot._USER_LANGUAGE_OVERRIDES)
         bot._TIKTOK_PHOTO_PENDING = {}
         bot._TIKTOK_DOWNLOAD_PENDING = {}
+        bot._TIKTOK_STORY_PENDING = {}
         bot._TIKTOK_DOWNLOAD_ACTIVE = set()
         bot._USER_LANGUAGE_OVERRIDES = {}
 
     def tearDown(self):
         (bot._TIKTOK_PHOTO_PENDING, bot._TIKTOK_DOWNLOAD_PENDING,
-         bot._TIKTOK_DOWNLOAD_ACTIVE, bot._USER_LANGUAGE_OVERRIDES) = self.saved
+         bot._TIKTOK_STORY_PENDING, bot._TIKTOK_DOWNLOAD_ACTIVE,
+         bot._USER_LANGUAGE_OVERRIDES) = self.saved
 
     def run_async(self, awaitable):
         return asyncio.run(awaitable)
@@ -165,11 +168,13 @@ class TikTokPhotoDownloadTests(unittest.TestCase):
         self.assertEqual(send.await_count, 1)
         self.assertIn("أُرسلت 1 صورة قبل التوقف", edit.await_args.kwargs["text"])
 
-    def test_story_still_unavailable(self):
-        with patch.object(bot.bot, "answer_callback_query", new_callable=AsyncMock) as answer:
-            self.run_async(bot.unavailable_download_callback(call("download:stories")))
-        self.assertTrue(answer.await_args.kwargs["show_alert"])
-        self.assertIn("الستوري غير متاح", answer.await_args.kwargs["text"])
+    def test_story_button_requests_a_public_username(self):
+        with patch.object(bot.bot, "answer_callback_query", new_callable=AsyncMock), \
+             patch.object(bot.bot, "send_message", new_callable=AsyncMock) as send:
+            self.run_async(bot.request_tiktok_story_username(call("download:stories")))
+        self.assertIn((505, 505), bot._TIKTOK_STORY_PENDING)
+        self.assertIsInstance(send.await_args.kwargs["reply_markup"], bot.types.ForceReply)
+        self.assertIn("القصص الصورية فقط", send.await_args.kwargs["text"])
 
 
 if __name__ == "__main__":

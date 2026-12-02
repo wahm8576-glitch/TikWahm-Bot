@@ -39,11 +39,20 @@ from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
 from private_section import PrivateSection
+from tiktok_stories import (
+    TikTokStoryAccessBlocked,
+    TikTokStoryError,
+    TikTokStoryRetryable,
+    download_story_image,
+    extract_story_image_urls,
+    request_story_payload,
+)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 bot = AsyncTeleBot(BOT_TOKEN)
+TIKTOK_STORY_SESSION_COOKIE = os.environ.pop("TIKTOK_STORY_SESSION_COOKIE", "").strip()
 
 
 def _constant_time_text_compare(left, right):
@@ -103,6 +112,7 @@ TIKTOK_MEDIA_TIMEOUT_SECONDS = 45
 MAX_TIKTOK_VIDEO_BYTES = 47 * 1024 * 1024
 MAX_TIKTOK_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_TIKTOK_PHOTOS = 35
+MAX_TIKTOK_STORY_IMAGES = 35
 TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS = 10 * 60
 TIKTOK_PROGRESS_INTERVAL_SECONDS = 1.0
 TIKTOK_SHORT_LINK_HOSTS = frozenset({
@@ -121,9 +131,12 @@ _INLINE_QUERY_LOCK = asyncio.Lock()
 _RETRY_IN_PROGRESS = set()
 _TIKTOK_DOWNLOAD_PENDING = {}
 _TIKTOK_PHOTO_PENDING = {}
+_TIKTOK_STORY_PENDING = {}
 _TIKTOK_DOWNLOAD_ACTIVE = set()
 _TIKTOK_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(1)
 _TIKTOK_DOWNLOAD_CONTROL_SESSIONS = {}
+_TIKTOK_STORY_PROXY_INDEX = 0
+_TIKTOK_STORY_PROXY_LOCK = asyncio.Lock()
 _BRIDGLY_LIST_CACHE = OrderedDict()
 _BRIDGLY_LIST_TASKS = {}
 _BRIDGLY_LIST_LOCK = asyncio.Lock()
@@ -662,6 +675,22 @@ def _fintok_account_type(value):
     return value
 
 
+def _profile_is_public(profile):
+    """Return True/False only when the public lookup explicitly reports account privacy."""
+    value = profile.get("private") if isinstance(profile, dict) else None
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return value == 0
+    if isinstance(value, str):
+        key = value.strip().casefold()
+        if key in {"false", "0", "no", "public", "public account"}:
+            return True
+        if key in {"true", "1", "yes", "private", "private account"}:
+            return False
+    return None
+
+
 def _fintok_language(value):
     if not isinstance(value, str) or not value.strip():
         return value
@@ -1145,6 +1174,100 @@ async def fetch_data_from_fintok(username: str, progress=None):
     if "timeout" in failures:
         return "انتهت مهلة البحث عبر المواقع المتاحة. حاول مرة أخرى لاحقًا."
     return "تعذر الاتصال بالمواقع المتاحة. حاول مرة أخرى لاحقًا."
+
+
+async def _current_tiktok_story_proxy():
+    async with _TIKTOK_STORY_PROXY_LOCK:
+        if not _PROXY_POOL:
+            return None, -1
+        index = _TIKTOK_STORY_PROXY_INDEX % len(_PROXY_POOL)
+        return dict(_PROXY_POOL[index]), index
+
+
+async def _advance_tiktok_story_proxy(expected_index):
+    global _TIKTOK_STORY_PROXY_INDEX
+    async with _TIKTOK_STORY_PROXY_LOCK:
+        if not _PROXY_POOL:
+            return
+        current = _TIKTOK_STORY_PROXY_INDEX % len(_PROXY_POOL)
+        if current == expected_index:
+            _TIKTOK_STORY_PROXY_INDEX = (current + 1) % len(_PROXY_POOL)
+
+
+async def _run_tiktok_story_request(request_function):
+    """Reuse the current proxy after success; advance only after transport failures."""
+    proxy_count = len(_PROXY_POOL)
+    if proxy_count == 0:
+        raise TikTokStoryError("No configured proxy is available")
+    attempted = set()
+    last_error = None
+    for _ in range(proxy_count):
+        proxy, proxy_index = await _current_tiktok_story_proxy()
+        if proxy is None or proxy_index in attempted:
+            break
+        try:
+            return await asyncio.to_thread(request_function, proxy)
+        except TikTokStoryRetryable as exc:
+            last_error = exc
+            attempted.add(proxy_index)
+            await _advance_tiktok_story_proxy(proxy_index)
+    if last_error is not None:
+        raise last_error
+    raise TikTokStoryError("Story request could not be completed")
+
+
+def _request_story_profile_from_fintok(username, proxy, origin):
+    try:
+        return _request_fintok_payload(
+            "/", {"username": username}, (username,), proxy, origin=origin
+        )
+    except _FinTokRequestRejected as exc:
+        raise TikTokStoryAccessBlocked("Public account lookup was refused") from exc
+    except (_ProxyConnectionBroken, _FinTokAttemptTimedOut) as exc:
+        raise TikTokStoryRetryable("Public account lookup could not connect") from exc
+
+
+async def _lookup_public_tiktok_account_for_story(username):
+    """Resolve secUid from the bot's existing public FinTok profile sources."""
+    for origin in SOCIAL_SITE_ORIGINS:
+        payload = await _run_tiktok_story_request(
+            lambda proxy, source=origin: _request_story_profile_from_fintok(
+                username, proxy, source
+            )
+        )
+        if str(payload.get("status", "")).casefold() != "ok":
+            continue
+        profile = payload.get("data")
+        if not isinstance(profile, dict):
+            continue
+        is_public = _profile_is_public(profile)
+        if is_public is False:
+            raise TikTokStoryError("This account is private")
+        if is_public is not True:
+            raise TikTokStoryError("Account visibility could not be confirmed")
+        sec_uid = str(profile.get("secUid") or "").strip()
+        if not sec_uid:
+            continue
+        public_username = normalize_username(str(profile.get("username") or username))
+        return {"username": public_username or username, "sec_uid": sec_uid}
+    raise TikTokStoryError("No public account profile was found")
+
+
+async def _fetch_public_tiktok_story_images(username):
+    if not TIKTOK_STORY_SESSION_COOKIE:
+        raise TikTokStoryError("Story session is not configured")
+    account = await _lookup_public_tiktok_account_for_story(username)
+    payload = await _run_tiktok_story_request(
+        lambda proxy: request_story_payload(
+            account["sec_uid"], account["username"],
+            TIKTOK_STORY_SESSION_COOKIE, proxy,
+            timeout=TIKTOK_API_TIMEOUT_SECONDS,
+        )
+    )
+    image_urls = extract_story_image_urls(payload, limit=MAX_TIKTOK_STORY_IMAGES)
+    if not image_urls:
+        raise TikTokStoryError("No public image stories are available")
+    return account["username"], image_urls
 
 
 def _arabic_digits(value) -> str:
@@ -1885,6 +2008,19 @@ def _pending_tiktok_photo_key(message):
     return key
 
 
+def _pending_tiktok_story_key(message):
+    key = _tiktok_download_key(message)
+    if key is None:
+        return None
+    expires_at = _TIKTOK_STORY_PENDING.get(key)
+    if expires_at is None:
+        return None
+    if expires_at <= time.monotonic():
+        _TIKTOK_STORY_PENDING.pop(key, None)
+        return None
+    return key
+
+
 def _is_trusted_tiktok_media_url(url):
     try:
         parsed = urlsplit(str(url))
@@ -2473,6 +2609,126 @@ async def _process_tiktok_photo_message(message, url):
     return False
 
 
+async def _process_tiktok_story_message(message, username):
+    chat_id = message.chat.id
+    key = _tiktok_download_key(message)
+    language = _user_language(getattr(message, "from_user", None))
+    if key is not None and key in _TIKTOK_DOWNLOAD_ACTIVE:
+        await bot.reply_to(
+            message,
+            "A download is already in progress." if language == "en"
+            else "يوجد تنزيل جارٍ بالفعل؛ انتظر حتى يكتمل.",
+        )
+        return False
+    if key is not None:
+        _TIKTOK_DOWNLOAD_ACTIVE.add(key)
+    status = None
+    sent_count = 0
+    resolved_username = username
+    try:
+        status = await bot.send_message(
+            chat_id=chat_id,
+            text="Looking for public image stories..." if language == "en"
+            else "جارٍ البحث عن القصص الصورية العامة...",
+            reply_to_message_id=getattr(message, "message_id", None),
+        )
+        async with _TIKTOK_DOWNLOAD_SEMAPHORE:
+            resolved_username, image_urls = await _fetch_public_tiktok_story_images(username)
+            for index, image_url in enumerate(image_urls, 1):
+                image_bytes, extension = await _run_tiktok_story_request(
+                    lambda proxy, media_url=image_url: download_story_image(
+                        media_url, proxy, timeout=TIKTOK_MEDIA_TIMEOUT_SECONDS
+                    )
+                )
+                caption = (
+                    f"Story {index}/{len(image_urls)} · @{resolved_username}"
+                    if language == "en"
+                    else f"ستوري صورية {index}/{len(image_urls)} · @{resolved_username}"
+                )
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=types.InputFile(
+                        BytesIO(image_bytes),
+                        file_name=f"tiktok_story_{index}.{extension}",
+                    ),
+                    caption=caption,
+                    reply_to_message_id=getattr(message, "message_id", None),
+                )
+                sent_count += 1
+        text = (
+            f"Sent {sent_count} public image story image(s) from @{resolved_username}."
+            if language == "en"
+            else f"✅ اكتمل التنزيل وأُرسلت {sent_count} صورة ستوري عامة من @{resolved_username}."
+        )
+        await bot.edit_message_text(chat_id=chat_id, message_id=status.message_id, text=text)
+        return True
+    except TikTokStoryAccessBlocked:
+        text = (
+            "TikTok refused the request or returned an access challenge. No proxy retry was made."
+            if language == "en"
+            else "رفض TikTok الطلب أو عرض تحدّي وصول؛ أوقفنا المحاولة دون تبديل البروكسي."
+        )
+    except TikTokStoryRetryable:
+        text = (
+            "The story source could not be reached through the available proxies. Try again later."
+            if language == "en"
+            else "تعذر الاتصال بمصدر القصص عبر البروكسيات المتاحة. حاول لاحقًا."
+        )
+    except TikTokStoryError as exc:
+        error_text = str(exc)
+        if "session is not configured" in error_text.casefold():
+            text = (
+                "Story downloads are not configured yet."
+                if language == "en" else "خدمة القصص غير مفعّلة حاليًا."
+            )
+        elif "private" in error_text.casefold():
+            text = (
+                "Stories are available here only for public accounts."
+                if language == "en" else "يدعم هذا المسار القصص من الحسابات العامة فقط."
+            )
+        elif "visibility could not be confirmed" in error_text.casefold():
+            text = (
+                "Could not confirm that this account is public."
+                if language == "en" else "تعذر التأكد من أن الحساب عام."
+            )
+        elif "no public account" in error_text.casefold():
+            text = (
+                "Could not find a public account with that username."
+                if language == "en" else "لم نعثر على حساب عام بهذا الاسم."
+            )
+        elif "no public image stories" in error_text.casefold():
+            text = (
+                "No public image stories were found for this account."
+                if language == "en" else "لا توجد قصص صورية عامة متاحة لهذا الحساب الآن."
+            )
+        else:
+            text = (
+                "Could not retrieve the public image stories. Please try again later."
+                if language == "en" else "تعذر جلب القصص الصورية العامة. حاول مرة أخرى لاحقًا."
+            )
+    except Exception as exc:
+        print(f"TikTok image-story delivery failed ({type(exc).__name__}).", flush=True)
+        text = (
+            "Could not download or send the story images. Please try again."
+            if language == "en" else "تعذر تنزيل صور الستوري أو إرسالها الآن. حاول مرة أخرى."
+        )
+    finally:
+        if key is not None:
+            _TIKTOK_DOWNLOAD_ACTIVE.discard(key)
+    if sent_count:
+        text += (
+            f" {sent_count} image(s) were already sent."
+            if language == "en" else f" أُرسلت {sent_count} صورة قبل التوقف."
+        )
+    if status:
+        await bot.edit_message_text(
+            chat_id=chat_id, message_id=status.message_id, text=f"❌ {text}"
+        )
+    else:
+        await bot.reply_to(message, f"❌ {text}")
+    return False
+
+
 @bot.message_handler(commands=["start", "help"])
 async def send_welcome(message):
     user = getattr(message, "from_user", None)
@@ -3015,18 +3271,33 @@ async def language_callback(call):
     )
 
 
-# ===== زر تحميل الستوري (غير متاح حاليًا) =====
+# ===== زر تحميل القصص الصورية العامة =====
 @bot.callback_query_handler(
     func=lambda call: bool(call.data and call.data == "download:stories")
 )
-async def unavailable_download_callback(call):
+async def request_tiktok_story_username(call):
+    await bot.answer_callback_query(call.id)
+    message = call.message
     language = _user_language(getattr(call, "from_user", None))
-    text = (
-        "Story downloads are not available yet."
-        if language == "en"
-        else "تحميل الستوري غير متاح حاليًا."
+    user_id = getattr(getattr(call, "from_user", None), "id", None)
+    key = (message.chat.id, user_id) if user_id is not None else None
+    await bot.send_message(
+        chat_id=message.chat.id,
+        text=(
+            "Send a public TikTok username or profile link. Image stories only."
+            if language == "en"
+            else "أرسل يوزر حساب TikTok عام أو رابط ملفه الشخصي. يدعم هذا المسار القصص الصورية فقط."
+        ),
+        reply_markup=types.ForceReply(
+            selective=True,
+            input_field_placeholder="Public TikTok username" if language == "en" else "يوزر الحساب العام",
+        ),
+        reply_to_message_id=message.message_id,
     )
-    await bot.answer_callback_query(call.id, text=text, show_alert=True)
+    if key is not None:
+        _TIKTOK_DOWNLOAD_PENDING.pop(key, None)
+        _TIKTOK_PHOTO_PENDING.pop(key, None)
+        _TIKTOK_STORY_PENDING[key] = time.monotonic() + TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS
 
 
 @bot.callback_query_handler(func=lambda call: bool(call.data and call.data == "download:photos"))
@@ -3048,6 +3319,7 @@ async def request_tiktok_photo_link(call):
     )
     if key is not None:
         _TIKTOK_DOWNLOAD_PENDING.pop(key, None)
+        _TIKTOK_STORY_PENDING.pop(key, None)
         _TIKTOK_PHOTO_PENDING[key] = time.monotonic() + TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS
 
 
@@ -3087,6 +3359,7 @@ async def request_tiktok_video_link(call):
     key = (chat_id, user_id) if user_id is not None else None
     if key is not None:
         _TIKTOK_PHOTO_PENDING.pop(key, None)
+        _TIKTOK_STORY_PENDING.pop(key, None)
         _TIKTOK_DOWNLOAD_PENDING[key] = time.monotonic() + TIKTOK_DOWNLOAD_PENDING_TTL_SECONDS
 
 
@@ -3606,6 +3879,21 @@ async def handle_username_message(message):
         return
 
     if await PRIVATE_SECTION.handle_message(message, raw_text):
+        return
+
+    pending_story_key = _pending_tiktok_story_key(message)
+    if pending_story_key is not None:
+        username = normalize_username(raw_text)
+        if username:
+            _TIKTOK_STORY_PENDING.pop(pending_story_key, None)
+            await _process_tiktok_story_message(message, username)
+        else:
+            language = _user_language(getattr(message, "from_user", None))
+            await bot.reply_to(
+                message,
+                "Send a valid public TikTok username or profile link." if language == "en"
+                else "أرسل يوزر TikTok عامًا أو رابط ملف شخصي صالحًا.",
+            )
         return
 
     pending_photo_key = _pending_tiktok_photo_key(message)

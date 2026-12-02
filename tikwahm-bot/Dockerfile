@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py ./bot.py
 COPY private_actions.py ./private_actions.py
 COPY private_section.py ./private_section.py
+COPY tiktok_stories.py ./tiktok_stories.py
 COPY proxy_admin.py ./proxy_admin.py
 COPY tikwahm_loading.gif ./tikwahm_loading.gif
 
