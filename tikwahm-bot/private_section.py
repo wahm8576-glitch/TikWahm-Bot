@@ -706,6 +706,7 @@ class PrivateSection:
                 "has_more": result.get("has_more") is True,
                 "page": 0,
                 "busy": False,
+                "pending_unfollow": None,
                 "expires_at": self._now() + PENDING_ACTION_TTL_SECONDS,
             }
             if not action["users"] and not action["has_more"]:
@@ -766,6 +767,7 @@ class PrivateSection:
             await self.send_menu(chat_id, getattr(call, "from_user", None), language=language)
             return
         if operation == "list":
+            action["pending_unfollow"] = None
             await self.bot.answer_callback_query(call.id)
             await self.bot.send_message(
                 chat_id=chat_id,
@@ -783,6 +785,7 @@ class PrivateSection:
                     call.id, text="Invalid page." if en else "صفحة غير صالحة.", show_alert=True
                 )
                 return
+            action["pending_unfollow"] = None
             await self.bot.answer_callback_query(call.id)
             end_needed = (requested_page + 1) * FOLLOWING_PAGE_SIZE
             while len(action["users"]) < end_needed and action.get("has_more"):
@@ -843,6 +846,8 @@ class PrivateSection:
             account = action["users"][index]
             username = str(account.get("username") or "")
             if operation == "select":
+                action["pending_unfollow"] = index
+                action["expires_at"] = self._now() + PENDING_ACTION_TTL_SECONDS
                 markup = self.types.InlineKeyboardMarkup(row_width=1)
                 markup.add(
                     self.types.InlineKeyboardButton(
@@ -865,6 +870,17 @@ class PrivateSection:
                 )
                 return
 
+            if action.get("pending_unfollow") != index:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text=(
+                        "Select the account first, then confirm its latest prompt."
+                        if en else "اختر الحساب أولًا ثم أكّد من رسالة التأكيد الحالية."
+                    ),
+                    show_alert=True,
+                )
+                return
+            action["pending_unfollow"] = None
             action["busy"] = True
             await self.bot.answer_callback_query(
                 call.id, text="Sending the confirmed request…" if en else "جارٍ إرسال الطلب المؤكَّد…"

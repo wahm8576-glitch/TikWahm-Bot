@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from threading import Event
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,15 +75,32 @@ class PrivateFollowingTests(unittest.IsolatedAsyncioTestCase):
         manager.session.post.assert_not_called()
 
         manager.session.post.return_value = FakeResponse({"status_code": 0, "message": "success"})
-        ok, reason = manager.unfollow_user({"user_id": "123", "sec_uid": "sec-123"})
+        sec_uid = "MS4wLjABAAAA-sec-123"
+        ok, reason = manager.unfollow_user({"user_id": "123", "sec_uid": sec_uid})
         self.assertTrue(ok)
         self.assertEqual(reason, "")
         manager.session.post.assert_called_once()
         self.assertTrue(manager.session.post.call_args.args[0].endswith("/api/commit/follow/user/"))
+        request = manager.session.post.call_args.kwargs
+        self.assertEqual(request["params"], {
+            "aid": "1988", "type": "0", "sec_user_id": sec_uid, "user_id": "123"
+        })
+        self.assertEqual(request["data"], request["params"])
+        self.assertEqual(request["timeout"], 10)
 
         manager.session.post.return_value = FakeResponse({"status_code": 0, "message": ""})
         ok, _reason = manager.unfollow_user({"user_id": "123"})
         self.assertFalse(ok)
+
+        calls_before_invalid_targets = manager.session.post.call_count
+        for invalid_target in (
+            {"user_id": "not-numeric"},
+            {"sec_uid": "12345"},
+            {"user_id": "1", "sec_uid": "bad sec uid"},
+        ):
+            with self.subTest(target=invalid_target):
+                self.assertEqual(manager.unfollow_user(invalid_target), (False, "invalid_request"))
+        self.assertEqual(manager.session.post.call_count, calls_before_invalid_targets)
 
     async def test_private_section_matches_reference_and_has_requested_buttons(self):
         bot = FakeBot()
@@ -142,6 +160,15 @@ class PrivateFollowingTests(unittest.IsolatedAsyncioTestCase):
         user = SimpleNamespace(id=42, first_name="Tester")
         chat = SimpleNamespace(id=42, type="private")
 
+        confirmation = SimpleNamespace(
+            id="confirm-before-select",
+            data="private:following:confirm:token:0",
+            from_user=user,
+            message=SimpleNamespace(message_id=11, chat=chat),
+        )
+        await section.callback(confirmation)
+        manager.unfollow_user.assert_not_called()
+
         selection = SimpleNamespace(
             id="select",
             data="private:following:select:token:0",
@@ -151,15 +178,110 @@ class PrivateFollowingTests(unittest.IsolatedAsyncioTestCase):
         await section.callback(selection)
         manager.unfollow_user.assert_not_called()
 
-        confirmation = SimpleNamespace(
-            id="confirm",
-            data="private:following:confirm:token:0",
-            from_user=user,
-            message=SimpleNamespace(message_id=11, chat=chat),
-        )
+        confirmation.id = "confirm"
+        confirmation.message.message_id = 12
         await section.callback(confirmation)
         manager.unfollow_user.assert_called_once_with(account)
         section._cancel_expiry(42)
+
+    async def test_confirmation_is_bound_to_the_latest_selected_account(self):
+        bot = FakeBot()
+        section = PrivateSection(bot, types, AsyncMock(), lambda _user: "ar")
+        manager = SimpleNamespace(unfollow_user=MagicMock(return_value=(True, "")))
+        users = [
+            {"user_id": "55", "sec_uid": "MS4wLjABAAAA-sec-55", "username": "first"},
+            {"user_id": "66", "sec_uid": "MS4wLjABAAAA-sec-66", "username": "second"},
+        ]
+        section.user_sessions[42] = {
+            "manager": manager,
+            "info": {"uid": "owner-42", "username": "owner"},
+            "expires_at": section._now() + 300,
+        }
+        section.following_actions["token"] = {
+            "user_id": 42,
+            "chat_id": 42,
+            "manager": manager,
+            "users": users,
+            "cursor": 0,
+            "has_more": False,
+            "page": 0,
+            "busy": False,
+            "pending_unfollow": None,
+            "expires_at": section._now() + 300,
+        }
+        user = SimpleNamespace(id=42, first_name="Tester")
+        chat = SimpleNamespace(id=42, type="private")
+
+        def make_call(data, callback_id):
+            return SimpleNamespace(
+                id=callback_id,
+                data=data,
+                from_user=user,
+                message=SimpleNamespace(message_id=20, chat=chat),
+            )
+
+        await section.callback(make_call("private:following:select:token:0", "select-first"))
+        await section.callback(make_call("private:following:select:token:1", "select-second"))
+        await section.callback(make_call("private:following:confirm:token:0", "confirm-stale"))
+        manager.unfollow_user.assert_not_called()
+
+        await section.callback(make_call("private:following:confirm:token:1", "confirm-current"))
+        manager.unfollow_user.assert_called_once_with(users[1])
+        section._cancel_expiry(42)
+
+    async def test_duplicate_confirm_is_rejected_while_unfollow_request_is_running(self):
+        bot = FakeBot()
+        section = PrivateSection(bot, types, AsyncMock(), lambda _user: "ar")
+        started = Event()
+        release = Event()
+
+        def slow_unfollow(_account):
+            started.set()
+            release.wait(timeout=2)
+            return True, ""
+
+        manager = SimpleNamespace(unfollow_user=MagicMock(side_effect=slow_unfollow))
+        account = {"user_id": "55", "sec_uid": "MS4wLjABAAAA-sec-55", "username": "sample"}
+        section.user_sessions[42] = {
+            "manager": manager,
+            "info": {"uid": "owner-42", "username": "owner"},
+            "expires_at": section._now() + 300,
+        }
+        section.following_actions["token"] = {
+            "user_id": 42,
+            "chat_id": 42,
+            "manager": manager,
+            "users": [account],
+            "cursor": 0,
+            "has_more": False,
+            "page": 0,
+            "busy": False,
+            "pending_unfollow": None,
+            "expires_at": section._now() + 300,
+        }
+        user = SimpleNamespace(id=42, first_name="Tester")
+        chat = SimpleNamespace(id=42, type="private")
+        selection = SimpleNamespace(
+            id="select", data="private:following:select:token:0", from_user=user,
+            message=SimpleNamespace(message_id=30, chat=chat),
+        )
+        confirmation = SimpleNamespace(
+            id="confirm", data="private:following:confirm:token:0", from_user=user,
+            message=SimpleNamespace(message_id=31, chat=chat),
+        )
+        await section.callback(selection)
+        first_request = asyncio.create_task(section.callback(confirmation))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 1.0))
+            duplicate = SimpleNamespace(
+                id="confirm-again", data=confirmation.data, from_user=user,
+                message=confirmation.message,
+            )
+            await section.callback(duplicate)
+            manager.unfollow_user.assert_called_once_with(account)
+        finally:
+            release.set()
+            await first_request
 
 
 if __name__ == "__main__":

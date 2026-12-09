@@ -830,7 +830,12 @@ class TikTokManager:
         if self._closed or not isinstance(user, dict):
             return False, "invalid_request"
         user_id = str(user.get("user_id") or user.get("id") or user.get("uid") or "")
-        sec_uid = str(user.get("sec_uid") or user.get("secUid") or "")
+        raw_sec_uid = str(user.get("sec_uid") or user.get("secUid") or "")
+        if user_id and not re.fullmatch(r"\d{1,32}", user_id):
+            return False, "invalid_request"
+        sec_uid = _valid_sec_uid(raw_sec_uid)
+        if raw_sec_uid and not sec_uid:
+            return False, "invalid_request"
         if not user_id and not sec_uid:
             return False, "invalid_request"
         params = {"aid": "1988", "type": "0"}
