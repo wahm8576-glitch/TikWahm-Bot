@@ -866,15 +866,30 @@ class PrivateSectionTests(unittest.TestCase):
             group_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
             self.sent_rich.reset_mock()
             await self.section.send_menu(321, self.user, language="ar")
-            private_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
-            return group_text, private_text
+            private_menu_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
+            self.fake_bot.send_message.reset_mock()
+            call = SimpleNamespace(
+                id="accounts",
+                data="private:accounts",
+                from_user=self.user,
+                message=SimpleNamespace(
+                    message_id=800,
+                    chat=SimpleNamespace(id=321, type="private"),
+                ),
+            )
+            await self.section.callback(call)
+            account_text = self.fake_bot.send_message.await_args.kwargs["text"]
+            self.section._cancel_expiry(self.user.id)
+            return group_text, private_menu_text, account_text
 
-        group_text, private_text = self.run_async(run_flow())
+        group_text, private_menu_text, account_text = self.run_async(run_flow())
         self.assertNotIn("12345", group_text)
         self.assertNotIn("@sample_user", group_text)
         self.assertIn("الحساب خاصة", group_text)
-        self.assertIn("البريد: لم يقدمه رد TikTok", private_text)
-        self.assertIn("الرقم: لم يقدمه رد TikTok", private_text)
+        self.assertEqual(private_menu_text, "مرحباً بك في القسم الخاص")
+        self.assertNotIn("@sample_user", private_menu_text)
+        self.assertIn("البريد: لم يقدمه رد TikTok", account_text)
+        self.assertIn("الرقم: لم يقدمه رد TikTok", account_text)
         manager.close.assert_not_called()
 
     def test_group_session_input_is_not_parsed(self):

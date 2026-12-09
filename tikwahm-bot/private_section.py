@@ -26,6 +26,7 @@ REPOST_PAGE_SIZE = 5
 MAX_REPOST_CATALOG_ITEMS = 500
 MAX_REPOST_CATALOG_PAGES = (MAX_REPOST_CATALOG_ITEMS + 29) // 30
 MAX_ACTIVE_REPOST_CATALOGS = 100
+FOLLOWING_PAGE_SIZE = 8
 
 
 class PrivateSection:
@@ -46,6 +47,7 @@ class PrivateSection:
         self.direct_actions = {}
         self.repost_catalogs = {}
         self.repost_loads = set()
+        self.following_actions = {}
         self.active_tasks = {}
         self.stop_events = {}
         self.verifying_users = set()
@@ -117,6 +119,40 @@ class PrivateSection:
 
     def _menu_keyboard(self, user_id, language):
         en = language == "en"
+        markup = self.types.InlineKeyboardMarkup(row_width=2)
+        markup.row(
+            self.types.InlineKeyboardButton(
+                "Remove reposts 🔄" if en else "إزالة الريبوستات 🔄",
+                callback_data="private:reposts",
+            ),
+            self.types.InlineKeyboardButton(
+                "Unfollow 👥" if en else "إلغاء المتابعة 👥",
+                callback_data="private:following",
+            ),
+        )
+        markup.row(
+            self.types.InlineKeyboardButton(
+                "View accounts" if en else "عرض الحسابات",
+                callback_data="private:accounts",
+            )
+        )
+        if user_id in self.active_tasks:
+            markup.row(
+                self.types.InlineKeyboardButton(
+                    "Stop operation" if en else "إيقاف العملية",
+                    callback_data="private:stop",
+                )
+            )
+        markup.row(
+            self.types.InlineKeyboardButton(
+                "Back ↩️" if en else "رجوع ↩️",
+                callback_data="menu:home",
+            )
+        )
+        return markup
+
+    def _accounts_keyboard(self, user_id, language):
+        en = language == "en"
         markup = self.types.InlineKeyboardMarkup(row_width=1)
         session = self._touch_session(user_id)
         if session:
@@ -126,35 +162,87 @@ class PrivateSection:
                     callback_data="private:likes",
                 ),
                 self.types.InlineKeyboardButton(
-                    "Delete reposts" if en else "حذف إعادة النشر",
-                    callback_data="private:reposts",
+                    "Switch account" if en else "تبديل الحساب",
+                    callback_data="private:connect",
                 ),
-            )
-            if user_id in self.active_tasks:
-                markup.add(
-                    self.types.InlineKeyboardButton(
-                        "Stop operation" if en else "إيقاف العملية",
-                        callback_data="private:stop",
-                    )
-                )
-            markup.add(
                 self.types.InlineKeyboardButton(
                     "Log out and clear session" if en else "تسجيل الخروج ومسح الجلسة",
                     callback_data="private:logout",
-                )
+                ),
             )
         else:
             markup.add(
                 self.types.InlineKeyboardButton(
-                    "Connect TikTok session" if en else "ربط جلسة TikTok",
+                    "Add account" if en else "إضافة حساب",
                     callback_data="private:connect",
                 )
             )
         markup.add(
             self.types.InlineKeyboardButton(
-                "Back" if en else "رجوع",
-                callback_data="menu:home",
+                "Back ↩️" if en else "رجوع ↩️",
+                callback_data="private:back",
             )
+        )
+        return markup
+
+    def _following_keyboard(self, token, action, en):
+        markup = self.types.InlineKeyboardMarkup(row_width=1)
+        start = action["page"] * FOLLOWING_PAGE_SIZE
+        visible = action["users"][start : start + FOLLOWING_PAGE_SIZE]
+        for offset, account in enumerate(visible, start=start):
+            username = str(account.get("username") or "")[:40]
+            markup.add(
+                self.types.InlineKeyboardButton(
+                    (f"Unfollow @{username}" if en else f"إلغاء متابعة @{username}")[:60],
+                    callback_data=f"private:following:select:{token}:{offset}",
+                )
+            )
+        nav = []
+        if action["page"] > 0:
+            nav.append(self.types.InlineKeyboardButton(
+                "Previous" if en else "السابق",
+                callback_data=f"private:following:page:{token}:{action['page'] - 1}",
+            ))
+        if start + FOLLOWING_PAGE_SIZE < len(action["users"]) or action.get("has_more"):
+            nav.append(self.types.InlineKeyboardButton(
+                "Next" if en else "التالي",
+                callback_data=f"private:following:page:{token}:{action['page'] + 1}",
+            ))
+        if nav:
+            markup.row(*nav)
+        markup.add(self.types.InlineKeyboardButton(
+            "Back ↩️" if en else "رجوع ↩️",
+            callback_data=f"private:following:cancel:{token}",
+        ))
+        return markup
+
+    @staticmethod
+    def _following_prompt_text(action, en):
+        page_number = action["page"] + 1
+        if en:
+            return (
+                f"Choose an account to unfollow (page {page_number}). Nothing changes until you confirm."
+                if action["users"]
+                else "TikTok returned no following accounts. No changes were made."
+            )
+        return (
+            f"اختر الحساب الذي تريد إلغاء متابعته (الصفحة {page_number}). لن يتغير شيء قبل التأكيد."
+            if action["users"]
+            else "لم يُرجع TikTok حسابات متابَعة؛ لم يُغيّر شيء."
+        )
+
+    def _session_input_markup(self, language):
+        en = language == "en"
+        markup = self.types.InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            self.types.InlineKeyboardButton(
+                "How to get a Session ID 👤" if en else "طريقة استخراج Session ID 👤",
+                callback_data="private:session_help",
+            ),
+            self.types.InlineKeyboardButton(
+                "Cancel" if en else "إلغاء",
+                callback_data="private:cancel",
+            ),
         )
         return markup
 
@@ -534,36 +622,305 @@ class PrivateSection:
         en = language == "en"
         user_id = self._user_id(user)
         self.user_languages[user_id] = language
+        if str(chat_id) != str(user_id):
+            blocks = [{
+                "type": "paragraph",
+                "text": (
+                    "Account tools are private. Open the bot's private chat to continue."
+                    if en else "أدوات الحساب خاصة. افتح المحادثة الخاصة مع البوت للمتابعة."
+                ),
+            }]
+            markup = self.types.InlineKeyboardMarkup(row_width=1)
+            markup.add(self.types.InlineKeyboardButton(
+                "Back" if en else "رجوع ↩️", callback_data="menu:home"
+            ))
+        elif en:
+            blocks = [
+                {"type": "paragraph", "text": "Welcome to the private section"},
+                {"type": "blockquote", "text": "From this section, you can easily and safely manage your account and use the administration tools and services linked to it."},
+                {"type": "paragraph", "text": "Use the buttons below to access the available services."},
+            ]
+        else:
+            blocks = [
+                {"type": "paragraph", "text": "مرحباً بك في القسم الخاص"},
+                {"type": "blockquote", "text": "يمكنك من خلال هذا القسم التحكم الكامل بحسابك بسهولة وأمان، واستخدام أدوات الإدارة والخدمات المرتبطة بالحساب."},
+                {"type": "paragraph", "text": "استخدم الأزرار بالأسفل للوصول إلى الخدمات المتاحة."},
+            ]
+        if str(chat_id) == str(user_id):
+            markup = self._menu_keyboard(user_id, language)
+        await self.send_rich_menu(
+            chat_id,
+            {"blocks": blocks, "is_rtl": not en},
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=markup,
+        )
+
+    async def _handle_following_callback(self, call, user_id, chat_id, language):
+        en = language == "en"
+        data = str(getattr(call, "data", "") or "")
+        if data == "private:following":
+            session = self._touch_session(user_id)
+            if not session:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text="Connect a TikTok session first." if en else "اربط جلسة TikTok أولًا.",
+                    show_alert=True,
+                )
+                return
+            if user_id in self.active_tasks:
+                await self.bot.answer_callback_query(
+                    call.id,
+                    text="An operation is already running." if en else "توجد عملية جارية بالفعل.",
+                    show_alert=True,
+                )
+                return
+            manager = session["manager"]
+            info = session.get("info", {})
+            sec_uid = str(info.get("sec_uid") or "")
+            if not sec_uid:
+                sec_uid = await asyncio.to_thread(
+                    manager.get_sec_uid, info.get("uid", ""), info.get("username", "")
+                )
+            await self.bot.answer_callback_query(
+                call.id, text="Loading…" if en else "جارٍ تحميل القائمة…"
+            )
+            result = await asyncio.to_thread(
+                manager.fetch_following,
+                info.get("uid", ""),
+                sec_uid=sec_uid,
+                count=30,
+                cursor=0,
+            )
+            if not isinstance(result, dict) or result.get("error"):
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "Could not load the following list. No account was changed."
+                        if en else "تعذّر تحميل قائمة المتابَعين؛ لم يُغيّر أي حساب."
+                    ),
+                    reply_markup=self._accounts_keyboard(user_id, language),
+                )
+                return
+            token = self._short_token()
+            action = {
+                "user_id": user_id,
+                "chat_id": chat_id,
+                "manager": manager,
+                "users": list(result.get("users") or []),
+                "cursor": result.get("cursor", 0),
+                "has_more": result.get("has_more") is True,
+                "page": 0,
+                "busy": False,
+                "expires_at": self._now() + PENDING_ACTION_TTL_SECONDS,
+            }
+            if not action["users"] and not action["has_more"]:
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text="TikTok returned no following accounts." if en else "لا توجد حسابات متابَعة في القائمة.",
+                    reply_markup=self._accounts_keyboard(user_id, language),
+                )
+                return
+            self.following_actions[token] = action
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=self._following_prompt_text(action, en),
+                reply_markup=self._following_keyboard(token, action, en),
+            )
+            return
+
+        parts = data.split(":")
+        if len(parts) < 4:
+            await self.bot.answer_callback_query(
+                call.id, text="Invalid action." if en else "خيار غير صالح.", show_alert=True
+            )
+            return
+        operation, token = parts[2], parts[3]
+        action = self.following_actions.get(token)
+        if (
+            not action
+            or action.get("user_id") != user_id
+            or action.get("chat_id") != chat_id
+            or action.get("expires_at", 0) <= self._now()
+        ):
+            self.following_actions.pop(token, None)
+            await self.bot.answer_callback_query(
+                call.id, text="This list expired." if en else "انتهت صلاحية القائمة.", show_alert=True
+            )
+            return
+        if action.get("busy"):
+            await self.bot.answer_callback_query(
+                call.id, text="An action is already running." if en else "يجري تنفيذ إجراء بالفعل.", show_alert=True
+            )
+            return
         session = self._touch_session(user_id)
-        if session:
-            if str(chat_id) == str(user_id):
+        if not session or session.get("manager") is not action.get("manager"):
+            self.following_actions.pop(token, None)
+            await self.bot.answer_callback_query(
+                call.id, text="The session is no longer available." if en else "لم تعد الجلسة متاحة.", show_alert=True
+            )
+            return
+        if user_id in self.active_tasks:
+            await self.bot.answer_callback_query(
+                call.id, text="An operation is already running." if en else "توجد عملية جارية بالفعل.", show_alert=True
+            )
+            return
+
+        if operation == "cancel":
+            self.following_actions.pop(token, None)
+            await self.bot.answer_callback_query(call.id)
+            await self.send_menu(chat_id, getattr(call, "from_user", None), language=language)
+            return
+        if operation == "list":
+            await self.bot.answer_callback_query(call.id)
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=self._following_prompt_text(action, en),
+                reply_markup=self._following_keyboard(token, action, en),
+            )
+            return
+        if operation == "page" and len(parts) == 5:
+            try:
+                requested_page = int(parts[4])
+            except (TypeError, ValueError):
+                requested_page = -1
+            if requested_page < 0 or abs(requested_page - action["page"]) != 1:
+                await self.bot.answer_callback_query(
+                    call.id, text="Invalid page." if en else "صفحة غير صالحة.", show_alert=True
+                )
+                return
+            await self.bot.answer_callback_query(call.id)
+            end_needed = (requested_page + 1) * FOLLOWING_PAGE_SIZE
+            while len(action["users"]) < end_needed and action.get("has_more"):
+                info = session.get("info", {})
+                sec_uid = str(info.get("sec_uid") or "")
+                if not sec_uid:
+                    sec_uid = await asyncio.to_thread(
+                        action["manager"].get_sec_uid,
+                        info.get("uid", ""),
+                        info.get("username", ""),
+                    )
+                result = await asyncio.to_thread(
+                    action["manager"].fetch_following,
+                    info.get("uid", ""),
+                    sec_uid=sec_uid,
+                    count=30,
+                    cursor=action.get("cursor", 0),
+                )
+                if not isinstance(result, dict) or result.get("error"):
+                    await self.bot.send_message(
+                        chat_id=chat_id,
+                        text="Could not load the next page; no account was changed." if en else "تعذّر تحميل الصفحة التالية؛ لم يُغيّر أي حساب.",
+                    )
+                    return
+                seen = {str(item.get("sec_uid") or item.get("user_id") or item.get("username")) for item in action["users"]}
+                for item in result.get("users") or []:
+                    key = str(item.get("sec_uid") or item.get("user_id") or item.get("username"))
+                    if key not in seen:
+                        action["users"].append(item)
+                        seen.add(key)
+                action["cursor"] = result.get("cursor", action.get("cursor", 0))
+                action["has_more"] = result.get("has_more") is True
+            if requested_page * FOLLOWING_PAGE_SIZE >= len(action["users"]):
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text="No more following accounts." if en else "لا توجد حسابات أخرى في القائمة.",
+                    reply_markup=self._following_keyboard(token, action, en),
+                )
+                return
+            action["page"] = requested_page
+            action["expires_at"] = self._now() + PENDING_ACTION_TTL_SECONDS
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=self._following_prompt_text(action, en),
+                reply_markup=self._following_keyboard(token, action, en),
+            )
+            return
+        if operation in {"select", "confirm"} and len(parts) == 5:
+            try:
+                index = int(parts[4])
+            except (TypeError, ValueError):
+                index = -1
+            if index < 0 or index >= len(action["users"]):
+                await self.bot.answer_callback_query(
+                    call.id, text="Invalid account." if en else "حساب غير صالح.", show_alert=True
+                )
+                return
+            account = action["users"][index]
+            username = str(account.get("username") or "")
+            if operation == "select":
+                markup = self.types.InlineKeyboardMarkup(row_width=1)
+                markup.add(
+                    self.types.InlineKeyboardButton(
+                        "Confirm unfollow" if en else "تأكيد إلغاء المتابعة",
+                        callback_data=f"private:following:confirm:{token}:{index}",
+                    ),
+                    self.types.InlineKeyboardButton(
+                        "Cancel" if en else "إلغاء",
+                        callback_data=f"private:following:list:{token}",
+                    ),
+                )
+                await self.bot.answer_callback_query(call.id)
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"Confirm unfollowing @{username}? This changes your TikTok account."
+                        if en else f"هل تؤكد إلغاء متابعة @{username}؟ سيغيّر ذلك حساب TikTok."
+                    ),
+                    reply_markup=markup,
+                )
+                return
+
+            action["busy"] = True
+            await self.bot.answer_callback_query(
+                call.id, text="Sending the confirmed request…" if en else "جارٍ إرسال الطلب المؤكَّد…"
+            )
+            succeeded, _reason = await asyncio.to_thread(action["manager"].unfollow_user, account)
+            self.following_actions.pop(token, None)
+            markup = self.types.InlineKeyboardMarkup(row_width=1)
+            markup.add(
+                self.types.InlineKeyboardButton(
+                    "Reload following list" if en else "إعادة تحميل قائمة المتابَعين",
+                    callback_data="private:following",
+                ),
+                self.types.InlineKeyboardButton(
+                    "View accounts" if en else "عرض الحسابات",
+                    callback_data="private:accounts",
+                ),
+            )
+            if succeeded:
                 text = (
-                    "Private account tools\n"
-                    + self._account_card_text(session.get("info", {}), True)
-                    + "\n\nThe session stays in this bot process's memory only. Choose a cleanup action, or log out to clear it."
-                    if en
-                    else "أدوات الحساب في القسم الخاص\n"
-                    + self._account_card_text(session.get("info", {}), False)
-                    + "\n\nتظل الجلسة في ذاكرة عملية البوت فقط. اختر إجراءً أو سجّل الخروج لمسحها."
+                    f"TikTok confirmed that @{username} was unfollowed."
+                    if en else f"أكد TikTok إلغاء متابعة @{username}."
                 )
             else:
                 text = (
-                    "Private account tools. Open the bot's private chat to view account details."
-                    if en else "أدوات الحساب خاصة. افتح المحادثة الخاصة مع البوت لعرض المعلومات."
+                    "TikTok did not confirm the result. Reload the following list to check the account before trying again; no automatic retry was sent."
+                    if en else "لم يؤكد TikTok نتيجة الطلب. أعد تحميل قائمة المتابَعين للتحقق قبل المحاولة مجددًا؛ لم يُرسل البوت طلبًا تلقائيًا آخر."
                 )
+            await self.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            return
+
+        await self.bot.answer_callback_query(
+            call.id, text="Unknown action." if en else "خيار غير معروف.", show_alert=True
+        )
+
+    async def _send_session_guide(self, chat_id, language):
+        en = language == "en"
+        if en:
+            blocks = [
+                {"type": "paragraph", "text": "How to get a Session ID 👤 :"},
+                {"type": "blockquote", "text": "1. Sign in to your own TikTok account in a browser.\n2. Use a trusted local cookie viewer for tiktok.com.\n3. Copy the value of the sessionid cookie and send it only in this private chat."},
+                {"type": "paragraph", "text": "A Session ID can grant access to your account. Never share it with another person or an untrusted service. Example: SESSION_ID_HERE (placeholder only)."},
+            ]
         else:
-            text = (
-                "Private account tools\nConnect your own TikTok session to review the account, "
-                "then choose a specific likes or reposts cleanup."
-                if en
-                else "أدوات الحساب في القسم الخاص\nيمكنك ربط جلسة حساب TikTok الذي تملكه، "
-                "ثم اختيار تنظيف محدد للإعجابات أو إعادة النشر."
-            )
+            blocks = [
+                {"type": "paragraph", "text": "طريقة استخراج Session ID 👤 :"},
+                {"type": "blockquote", "text": "1. سجّل الدخول إلى حسابك أنت في TikTok من المتصفح.\n2. استخدم أداة موثوقة على جهازك لعرض كوكيز tiktok.com.\n3. انسخ قيمة كوكي sessionid وأرسلها في هذه المحادثة الخاصة فقط."},
+                {"type": "paragraph", "text": "قد تتيح Session ID الوصول إلى حسابك. لا تشاركها مع أي شخص أو خدمة غير موثوقة. المثال: SESSION_ID_HERE (نص توضيحي فقط)."},
+            ]
         await self.send_rich_menu(
             chat_id,
-            {"blocks": [{"type": "paragraph", "text": text}], "is_rtl": not en},
-            reply_to_message_id=reply_to_message_id,
-            reply_markup=self._menu_keyboard(self._user_id(user), language),
+            {"blocks": blocks, "is_rtl": not en},
         )
 
     def _disclosure_markup(self, language):
@@ -619,6 +976,11 @@ class PrivateSection:
             "البوت تمسحها. استخدم حسابك أنت "
             "فقط، ولا ترسل الجلسة في مجموعة. يُستحسن إبطال الجلسة من إعدادات أمان TikTok بعد الاستخدام."
         )
+        if self.user_sessions.get(self._user_id(getattr(call, "from_user", None))):
+            text += (
+                "\n\nA new session will replace the currently linked account."
+                if en else "\n\nستحل الجلسة الجديدة محل الحساب المرتبط حاليًا."
+            )
         await self.bot.send_message(
             chat_id=call.message.chat.id,
             text=text,
@@ -667,18 +1029,69 @@ class PrivateSection:
                 return
             self.pending_sessions[user_id] = self._now() + SESSION_INPUT_TTL_SECONDS
             await self.bot.answer_callback_query(call.id)
+            replacing = bool(self.user_sessions.get(user_id))
+            if en:
+                text = (
+                    "🔐 Add a TikTok account\n\n"
+                    "Send the Session ID for the account you want to link. The bot will verify it as soon as it arrives.\n\n"
+                    "✅ If verification succeeds, the account will be linked temporarily and the information TikTok returns will be shown.\n"
+                    "❌ If the Session ID is invalid or expired, you will see an error explaining that.\n\n"
+                    "You may send the Session ID alone, a complete Cookie header/text, one cookie name=value per line, or a JSON cookie export. Use /cancel to cancel."
+                    + ("\n\nThe new session will replace the currently linked account." if replacing else "")
+                )
+            else:
+                text = (
+                    "🔐 تسجيل حساب جديد\n\n"
+                    "أرسل Session ID الخاص بالحساب الذي ترغب بإضافته. سيقوم البوت بالتحقق من الجلسة فور استلامها للتأكد من صحتها وفعاليتها.\n\n"
+                    "✅ عند نجاح التحقق، سيتم ربط الحساب مؤقتًا وعرض المعلومات التي يعيدها TikTok.\n"
+                    "❌ أما إذا كانت الجلسة غير صحيحة أو منتهية، فستظهر لك رسالة خطأ توضح ذلك.\n\n"
+                    "يمكنك إرسال Session ID فقط، أو Cookie header/text كامل، أو كل كوكي في سطر بصيغة name=value، أو تصدير JSON للكوكيز. اكتب /cancel للإلغاء."
+                    + ("\n\nستحل الجلسة الجديدة محل الحساب المرتبط حاليًا." if replacing else "")
+                )
             await self.bot.send_message(
                 chat_id=chat_id,
-                text=(
-                    "Paste exactly as provided, in one of these formats: bare Session ID; full "
-                    "Cookie header/text; one cookie name=value per line; or JSON cookie export. "
-                    "Use /cancel to cancel."
-                    if en
-                    else "الصق البيانات كما نسختها بأحد التنسيقات: Session ID فقط، أو Cookie "
-                    "header/text كامل، أو كل كوكي في سطر بصيغة name=value، أو تصدير JSON للكوكيز. "
-                    "اكتب /cancel للإلغاء."
-                ),
+                text=text,
+                reply_markup=self._session_input_markup(language),
             )
+            return
+
+        if data == "private:session_help":
+            await self.bot.answer_callback_query(call.id)
+            await self._send_session_guide(chat_id, language)
+            return
+
+        if data == "private:accounts":
+            session = self._touch_session(user_id)
+            if session:
+                text = (
+                    "Linked account (temporary)\n\n"
+                    + self._account_card_text(session.get("info", {}), True)
+                    + "\n\nOnly one account can be linked at a time. The session is held in process memory and expires after inactivity."
+                    if en
+                    else "الحساب المرتبط (مؤقتًا)\n\n"
+                    + self._account_card_text(session.get("info", {}), False)
+                    + "\n\nيمكن ربط حساب واحد في الوقت نفسه. تُحفظ الجلسة في ذاكرة عملية البوت وتنتهي بعد عدم الاستخدام."
+                )
+            else:
+                text = (
+                    "No accounts are linked. Please add at least one account."
+                    if en else "لا توجد حسابات، يرجى إضافة حساب واحد على الأقل."
+                )
+            await self.bot.answer_callback_query(call.id)
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=self._accounts_keyboard(user_id, language),
+            )
+            return
+
+        if data == "private:back":
+            await self.bot.answer_callback_query(call.id)
+            await self.send_menu(chat_id, user, language=language)
+            return
+
+        if data == "private:following" or data.startswith("private:following:"):
+            await self._handle_following_callback(call, user_id, chat_id, language)
             return
 
         if data == "private:cancel":
@@ -978,7 +1391,7 @@ class PrivateSection:
 
     def _discard_user_actions(self, user_id):
         self.pending_selections.pop(user_id, None)
-        for mapping in (self.confirmations, self.direct_actions, self.repost_catalogs):
+        for mapping in (self.confirmations, self.direct_actions, self.repost_catalogs, self.following_actions):
             for token, action in list(mapping.items()):
                 if action.get("user_id") == user_id:
                     mapping.pop(token, None)

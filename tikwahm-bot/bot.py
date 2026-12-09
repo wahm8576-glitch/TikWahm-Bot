@@ -5192,8 +5192,6 @@ def _country_terms_text(price=None):
         "مدة الاشتراك المتكرر إلى أيام أو ساعات أو دقائق. يبقى الوصول متاحًا حتى "
         "نهاية الفترة المدفوعة.\n"
         + price_line
-        + "اضغط «أوافق على الشروط وأتابع» للمتابعة إلى رابط الدفع.\n"
-        + "إدارة التجديد: /subscription و /cancel_subscription. للدعم: /support."
     )
 
 
@@ -5568,9 +5566,8 @@ app = FastAPI(title="TikWahm Test Bot", lifespan=lifespan)
 
 
 from proxy_admin import build_password_hash, build_proxy_admin_router
-_ADMIN_PASSWORD = os.environ.pop("TIKWAHM_PROXY_DASHBOARD_PASSWORD", "")
-_PROXY_ADMIN_PASSWORD_HASH = build_password_hash(_ADMIN_PASSWORD, BOT_TOKEN)
-del _ADMIN_PASSWORD
+from admin_panel import ADMIN_USER_ID
+_PROXY_ADMIN_PASSWORD_HASH = build_password_hash(str(ADMIN_USER_ID), BOT_TOKEN)
 app.include_router(build_proxy_admin_router(
     get_entries=lambda: [dict(item) for item in _PROXY_ADMIN_ENTRIES],
     save_entries=_save_proxy_admin_entries,
