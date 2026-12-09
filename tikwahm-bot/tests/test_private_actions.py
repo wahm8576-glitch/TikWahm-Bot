@@ -863,10 +863,10 @@ class PrivateSectionTests(unittest.TestCase):
 
         async def run_flow():
             await self.section.send_menu(-100321, self.user, language="ar")
-            group_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
-            self.sent_rich.reset_mock()
+            group_text = self.fake_bot.send_message.await_args.kwargs["text"]
+            self.fake_bot.send_message.reset_mock()
             await self.section.send_menu(321, self.user, language="ar")
-            private_menu_text = self.sent_rich.await_args.args[1]["blocks"][0]["text"]
+            private_menu_text = self.fake_bot.send_message.await_args.kwargs["text"]
             self.fake_bot.send_message.reset_mock()
             call = SimpleNamespace(
                 id="accounts",
@@ -886,11 +886,28 @@ class PrivateSectionTests(unittest.TestCase):
         self.assertNotIn("12345", group_text)
         self.assertNotIn("@sample_user", group_text)
         self.assertIn("الحساب خاصة", group_text)
-        self.assertEqual(private_menu_text, "مرحباً بك في القسم الخاص")
+        self.assertTrue(private_menu_text.startswith("مرحباً بك في القسم الخاص"))
         self.assertNotIn("@sample_user", private_menu_text)
         self.assertIn("البريد: لم يقدمه رد TikTok", account_text)
         self.assertIn("الرقم: لم يقدمه رد TikTok", account_text)
         manager.close.assert_not_called()
+
+    def test_private_menu_uses_standard_message_and_keeps_action_buttons(self):
+        self.run_async(self.section.send_menu(321, self.user, language="ar"))
+
+        self.sent_rich.assert_not_awaited()
+        self.fake_bot.send_message.assert_awaited_once()
+        sent = self.fake_bot.send_message.await_args.kwargs
+        self.assertEqual(sent["chat_id"], 321)
+        self.assertIn("مرحباً بك في القسم الخاص", sent["text"])
+        callback_data = {
+            button.callback_data
+            for row in sent["reply_markup"].keyboard
+            for button in row
+        }
+        self.assertIn("private:reposts", callback_data)
+        self.assertIn("private:following", callback_data)
+        self.assertIn("private:accounts", callback_data)
 
     def test_group_session_input_is_not_parsed(self):
         self.section.pending_sessions[self.user.id] = self.section._now() + 60

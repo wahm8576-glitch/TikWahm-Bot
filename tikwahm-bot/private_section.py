@@ -623,37 +623,32 @@ class PrivateSection:
         user_id = self._user_id(user)
         self.user_languages[user_id] = language
         if str(chat_id) != str(user_id):
-            blocks = [{
-                "type": "paragraph",
-                "text": (
-                    "Account tools are private. Open the bot's private chat to continue."
-                    if en else "أدوات الحساب خاصة. افتح المحادثة الخاصة مع البوت للمتابعة."
-                ),
-            }]
+            text = (
+                "Account tools are private. Open the bot's private chat to continue."
+                if en else "أدوات الحساب خاصة. افتح المحادثة الخاصة مع البوت للمتابعة."
+            )
             markup = self.types.InlineKeyboardMarkup(row_width=1)
             markup.add(self.types.InlineKeyboardButton(
                 "Back" if en else "رجوع ↩️", callback_data="menu:home"
             ))
         elif en:
-            blocks = [
-                {"type": "paragraph", "text": "Welcome to the private section"},
-                {"type": "blockquote", "text": "From this section, you can easily and safely manage your account and use the administration tools and services linked to it."},
-                {"type": "paragraph", "text": "Use the buttons below to access the available services."},
-            ]
-        else:
-            blocks = [
-                {"type": "paragraph", "text": "مرحباً بك في القسم الخاص"},
-                {"type": "blockquote", "text": "يمكنك من خلال هذا القسم التحكم الكامل بحسابك بسهولة وأمان، واستخدام أدوات الإدارة والخدمات المرتبطة بالحساب."},
-                {"type": "paragraph", "text": "استخدم الأزرار بالأسفل للوصول إلى الخدمات المتاحة."},
-            ]
-        if str(chat_id) == str(user_id):
+            text = (
+                "Welcome to the private section\n\n"
+                "From this section, you can easily and safely manage your account and use the administration tools and services linked to it.\n\n"
+                "Use the buttons below to access the available services."
+            )
             markup = self._menu_keyboard(user_id, language)
-        await self.send_rich_menu(
-            chat_id,
-            {"blocks": blocks, "is_rtl": not en},
-            reply_to_message_id=reply_to_message_id,
-            reply_markup=markup,
-        )
+        else:
+            markup = self._menu_keyboard(user_id, language)
+            text = (
+                "مرحباً بك في القسم الخاص\n\n"
+                "يمكنك من خلال هذا القسم التحكم الكامل بحسابك بسهولة وأمان، واستخدام أدوات الإدارة والخدمات المرتبطة بالحساب.\n\n"
+                "استخدم الأزرار بالأسفل للوصول إلى الخدمات المتاحة."
+            )
+        message = {"chat_id": chat_id, "text": text, "reply_markup": markup}
+        if reply_to_message_id is not None:
+            message["reply_to_message_id"] = reply_to_message_id
+        await self.bot.send_message(**message)
 
     async def _handle_following_callback(self, call, user_id, chat_id, language):
         en = language == "en"

@@ -92,21 +92,15 @@ class PrivateFollowingTests(unittest.IsolatedAsyncioTestCase):
 
         await section.send_menu(42, user, language="ar")
 
-        message = rich_send.await_args.args[1]
-        self.assertEqual(
-            [block["type"] for block in message["blocks"]],
-            ["paragraph", "blockquote", "paragraph"],
-        )
-        self.assertEqual(message["blocks"][0]["text"], "مرحباً بك في القسم الخاص")
-        self.assertEqual(
-            message["blocks"][1]["text"],
+        rich_send.assert_not_awaited()
+        sent = bot.send_message.await_args.kwargs
+        self.assertIn("مرحباً بك في القسم الخاص", sent["text"])
+        self.assertIn(
             "يمكنك من خلال هذا القسم التحكم الكامل بحسابك بسهولة وأمان، واستخدام أدوات الإدارة والخدمات المرتبطة بالحساب.",
+            sent["text"],
         )
-        self.assertEqual(
-            message["blocks"][2]["text"],
-            "استخدم الأزرار بالأسفل للوصول إلى الخدمات المتاحة.",
-        )
-        keyboard = rich_send.await_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+        self.assertIn("استخدم الأزرار بالأسفل للوصول إلى الخدمات المتاحة.", sent["text"])
+        keyboard = sent["reply_markup"].to_dict()["inline_keyboard"]
         self.assertEqual(
             [[button["text"] for button in row] for row in keyboard],
             [["إزالة الريبوستات 🔄", "إلغاء المتابعة 👥"], ["عرض الحسابات"], ["رجوع ↩️"]],
@@ -117,10 +111,11 @@ class PrivateFollowingTests(unittest.IsolatedAsyncioTestCase):
         rich_send = AsyncMock()
         section = PrivateSection(bot, types, rich_send, lambda _user: "en")
         await section.send_menu(42, SimpleNamespace(id=42), language="en")
-        self.assertIsNotNone(rich_send.await_args.kwargs["reply_markup"])
-        self.assertEqual(
-            rich_send.await_args.args[1]["blocks"][0]["text"],
+        rich_send.assert_not_awaited()
+        self.assertIsNotNone(bot.send_message.await_args.kwargs["reply_markup"])
+        self.assertIn(
             "Welcome to the private section",
+            bot.send_message.await_args.kwargs["text"],
         )
 
     async def test_unfollow_request_runs_only_after_explicit_confirmation(self):
