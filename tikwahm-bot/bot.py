@@ -3819,6 +3819,10 @@ async def country_admin_callback(call):
 
 @bot.message_handler(content_types=["document"])
 async def handle_private_section_document(message):
+    user_id = getattr(getattr(message, "from_user", None), "id", None)
+    if user_id is not None and user_id in PRIVATE_SECTION.pending_sessions:
+        if await PRIVATE_SECTION.handle_document(message):
+            return
     if ADMIN_PANEL is not None and await ADMIN_PANEL.handle_document(message):
         return
     if await PRIVATE_SECTION.handle_document(message):
@@ -3830,6 +3834,14 @@ async def handle_username_message(message):
     global _ADMIN_USER_ID, _ADMIN_PENDING_PRICE_USER_ID
     raw_text = getattr(message, "text", None) or ""
     user_id = getattr(getattr(message, "from_user", None), "id", None)
+    private_input_pending = user_id is not None and (
+        user_id in PRIVATE_SECTION.pending_sessions
+        or user_id in PRIVATE_SECTION.pending_counts
+        or user_id in PRIVATE_SECTION.pending_selections
+        or user_id in PRIVATE_SECTION.verifying_users
+    )
+    if private_input_pending and await PRIVATE_SECTION.handle_message(message, raw_text):
+        return
     if ADMIN_PANEL is not None and await ADMIN_PANEL.handle_message(message, raw_text):
         return
     if ADMIN_PANEL_COMMAND and user_id is not None and _constant_time_text_compare(raw_text, ADMIN_PANEL_COMMAND):

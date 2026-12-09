@@ -1550,6 +1550,56 @@ class MainBotIntegrationTests(unittest.TestCase):
             asyncio.run(bot.handle_private_section_document(message))
         handle.assert_awaited_once_with(message)
 
+    def test_pending_private_session_precedes_admin_panel_for_text(self):
+        user_id = 987654321
+        message = SimpleNamespace(
+            text="sessionid=synthetic-session-value-123456",
+            from_user=SimpleNamespace(id=user_id, language_code="ar"),
+            chat=SimpleNamespace(id=user_id, type="private"),
+        )
+        pending = bot.PRIVATE_SECTION.pending_sessions
+        previous = pending.get(user_id)
+        pending[user_id] = 10**20
+        try:
+            with patch.object(
+                bot.PRIVATE_SECTION, "handle_message", new_callable=AsyncMock, return_value=True
+            ) as private_handle, patch.object(
+                bot.ADMIN_PANEL, "handle_message", new_callable=AsyncMock, return_value=True
+            ) as admin_handle:
+                asyncio.run(bot.handle_username_message(message))
+            private_handle.assert_awaited_once_with(message, message.text)
+            admin_handle.assert_not_awaited()
+        finally:
+            if previous is None:
+                pending.pop(user_id, None)
+            else:
+                pending[user_id] = previous
+
+    def test_pending_private_session_precedes_admin_panel_for_document(self):
+        user_id = 987654322
+        message = SimpleNamespace(
+            document=SimpleNamespace(file_id="synthetic-session-file", file_name="cookies.json"),
+            from_user=SimpleNamespace(id=user_id, language_code="ar"),
+            chat=SimpleNamespace(id=user_id, type="private"),
+        )
+        pending = bot.PRIVATE_SECTION.pending_sessions
+        previous = pending.get(user_id)
+        pending[user_id] = 10**20
+        try:
+            with patch.object(
+                bot.PRIVATE_SECTION, "handle_document", new_callable=AsyncMock, return_value=True
+            ) as private_handle, patch.object(
+                bot.ADMIN_PANEL, "handle_document", new_callable=AsyncMock, return_value=True
+            ) as admin_handle:
+                asyncio.run(bot.handle_private_section_document(message))
+            private_handle.assert_awaited_once_with(message)
+            admin_handle.assert_not_awaited()
+        finally:
+            if previous is None:
+                pending.pop(user_id, None)
+            else:
+                pending[user_id] = previous
+
     def test_admin_command_comparison_handles_arabic_message_text(self):
         message = SimpleNamespace(
             text="رسالة عربية",
