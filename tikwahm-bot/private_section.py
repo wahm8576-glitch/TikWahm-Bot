@@ -30,11 +30,22 @@ FOLLOWING_PAGE_SIZE = 8
 
 
 class PrivateSection:
-    def __init__(self, bot, types, send_rich_menu, user_language):
+    def __init__(
+        self,
+        bot,
+        types,
+        send_rich_menu,
+        user_language,
+        *,
+        vip_access=None,
+        vip_trial_available=None,
+    ):
         self.bot = bot
         self.types = types
         self.send_rich_menu = send_rich_menu
         self.user_language = user_language
+        self.vip_access = vip_access or (lambda _user_id: True)
+        self.vip_trial_available = vip_trial_available or (lambda _user_id: False)
 
         # These credentials exist only in this Python process's memory.
         self.user_sessions = {}
@@ -116,6 +127,75 @@ class PrivateSection:
     @staticmethod
     def _chat_is_private(message):
         return getattr(getattr(message, "chat", None), "type", None) == "private"
+
+    def _has_vip_access(self, user_id):
+        try:
+            return bool(self.vip_access(user_id))
+        except Exception:
+            return False
+
+    def _vip_access_markup(self, user_id, language):
+        en = language == "en"
+        markup = self.types.InlineKeyboardMarkup(row_width=1)
+        try:
+            trial_available = bool(self.vip_trial_available(user_id))
+        except Exception:
+            trial_available = False
+        if trial_available:
+            markup.add(self.types.InlineKeyboardButton(
+                "Start free VIP trial 🎁" if en else "ابدأ تجربة VIP المجانية 🎁",
+                callback_data="vip:trial",
+            ))
+        markup.add(self.types.InlineKeyboardButton(
+            "VIP Features 👑" if en else "ميزات VIP 👑",
+            callback_data="menu:vip",
+        ))
+        markup.add(self.types.InlineKeyboardButton(
+            "Back ↩️" if en else "رجوع ↩️",
+            callback_data="menu:home",
+        ))
+        return markup
+
+    async def _prompt_vip_access(
+        self,
+        user_id,
+        chat_id,
+        language,
+        *,
+        callback_id=None,
+        reply_to_message_id=None,
+        sensitive_input_removed=None,
+    ):
+        en = language == "en"
+        if callback_id is not None:
+            await self.bot.answer_callback_query(
+                callback_id,
+                text="This section requires VIP access." if en else "القسم الخاص يتطلب عضوية VIP فعالة.",
+                show_alert=True,
+            )
+        if sensitive_input_removed is True:
+            text = (
+                "This session input was not processed and its message was deleted because VIP access is required."
+                if en else "لم تتم معالجة بيانات الجلسة، وحُذفت رسالتها لأن هذا الإجراء يتطلب عضوية VIP فعالة."
+            )
+        elif sensitive_input_removed is False:
+            text = (
+                "This session input was not processed. I could not delete the message; remove it and revoke the session if it contains one. VIP access is required."
+                if en else "لم تتم معالجة بيانات الجلسة، وتعذر حذف الرسالة؛ احذفها وأبطل الجلسة إن كانت تحتوي بياناتها. يتطلب القسم عضوية VIP فعالة."
+            )
+        else:
+            text = (
+                "The private section is part of VIP features."
+                if en else "القسم الخاص مدمج ضمن ميزات VIP ويتطلب عضوية فعالة."
+            )
+        if sensitive_input_removed is True:
+            reply_to_message_id = None
+        await self.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=self._vip_access_markup(user_id, language),
+            reply_to_message_id=reply_to_message_id,
+        )
 
     def _menu_keyboard(self, user_id, language):
         en = language == "en"
@@ -621,6 +701,14 @@ class PrivateSection:
         language = language or self.user_language(user)
         en = language == "en"
         user_id = self._user_id(user)
+        if not self._has_vip_access(user_id):
+            await self._prompt_vip_access(
+                user_id,
+                chat_id,
+                language,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return
         self.user_languages[user_id] = language
         if str(chat_id) != str(user_id):
             text = (
@@ -1013,6 +1101,15 @@ class PrivateSection:
                 call.id,
                 text="Open the bot's private chat first." if en else "افتح المحادثة الخاصة مع البوت أولًا.",
                 show_alert=True,
+            )
+            return
+        if data != "private:stop" and not self._has_vip_access(user_id):
+            await self._prompt_vip_access(
+                user_id,
+                chat_id,
+                language,
+                callback_id=call.id,
+                reply_to_message_id=getattr(message, "message_id", None),
             )
             return
         self.user_languages[user_id] = language
@@ -1444,6 +1541,21 @@ class PrivateSection:
             await self.bot.reply_to(message, "Cancelled." if en else "تم الإلغاء.")
             return True
 
+        if not self._has_vip_access(user_id):
+            sensitive_input_removed = None
+            if pending_session is not None:
+                sensitive_input_removed = await self._try_delete_message(
+                    chat_id, getattr(message, "message_id", None)
+                )
+            await self._prompt_vip_access(
+                user_id,
+                chat_id,
+                language,
+                reply_to_message_id=getattr(message, "message_id", None),
+                sensitive_input_removed=sensitive_input_removed,
+            )
+            return True
+
         if pending_session is not None:
             if pending_session <= self._now():
                 self.pending_sessions.pop(user_id, None)
@@ -1736,6 +1848,19 @@ class PrivateSection:
                 if en else "أكمل هذه الخطوة في المحادثة الخاصة مع البوت.",
             )
             return True
+        if not self._has_vip_access(user_id):
+            message_removed = await self._try_delete_message(
+                getattr(getattr(message, "chat", None), "id", None),
+                getattr(message, "message_id", None),
+            )
+            await self._prompt_vip_access(
+                user_id,
+                getattr(getattr(message, "chat", None), "id", None),
+                language,
+                reply_to_message_id=getattr(message, "message_id", None),
+                sensitive_input_removed=message_removed,
+            )
+            return True
         if pending_session <= self._now():
             self.pending_sessions.pop(user_id, None)
             await self.bot.reply_to(
@@ -1808,6 +1933,7 @@ class PrivateSection:
         if (
             user_id is None
             or not self._chat_is_private(message)
+            or not self._has_vip_access(user_id)
             or user_id not in self.user_sessions
             or user_id in self.active_tasks
         ):

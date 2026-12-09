@@ -90,6 +90,59 @@ class WelcomeMenuTests(unittest.TestCase):
             bot._WELCOME_COPY["en"]["sections"],
         )
 
+    def test_new_users_default_to_arabic_but_can_choose_english(self):
+        user = SimpleNamespace(id=505, language_code="en")
+        self.assertEqual(bot._user_language(user), "ar")
+        bot._USER_LANGUAGE_OVERRIDES[505] = "en"
+        self.assertEqual(bot._user_language(user), "en")
+
+    def test_home_menu_shows_vip_hub_and_free_trial_when_configured(self):
+        with patch.object(
+            bot.ADMIN_PANEL, "private_section_is_vip", return_value=True
+        ), patch.object(
+            bot.ADMIN_PANEL, "vip_trial_available", return_value=True
+        ):
+            keyboard = bot._welcome_inline_keyboard("ar", user_id=606)
+
+        rows = keyboard.to_dict()["inline_keyboard"]
+        self.assertEqual(
+            [[button["text"] for button in row] for row in rows],
+            [
+                ["ميزات VIP 👑"],
+                ["قسم البحث 🪐", "قسم التحميل ⬇️"],
+                ["ابدأ تجربة VIP المجانية 🎁"],
+                ["تغيير اللغة 🌐"],
+            ],
+        )
+        self.assertEqual(rows[0][0]["callback_data"], "menu:vip")
+        self.assertEqual(rows[2][0]["callback_data"], "vip:trial")
+
+    def test_private_section_is_gated_by_vip_only_when_merged(self):
+        user = SimpleNamespace(id=707, first_name="User", language_code="en")
+        bot._USER_LANGUAGE_OVERRIDES[707] = "en"
+        with patch.object(
+            bot.ADMIN_PANEL, "private_section_is_vip", return_value=True
+        ), patch.object(
+            bot.ADMIN_PANEL, "is_vip", return_value=False
+        ), patch.object(
+            bot.ADMIN_PANEL, "vip_trial_available", return_value=True
+        ), patch.object(
+            bot, "_send_rich_menu", new_callable=AsyncMock
+        ) as send_menu, patch.object(
+            bot.PRIVATE_SECTION, "send_menu", new_callable=AsyncMock
+        ) as private_menu:
+            self.arun(bot._send_menu_section(101, user, "private"))
+
+        private_menu.assert_not_awaited()
+        send_menu.assert_awaited_once()
+        self.assertIn("part of VIP", send_menu.await_args.args[1]["blocks"][0]["text"])
+        callbacks = [
+            button["callback_data"]
+            for row in send_menu.await_args.kwargs["reply_markup"].to_dict()["inline_keyboard"]
+            for button in row
+        ]
+        self.assertIn("vip:trial", callbacks)
+
     def test_english_inline_keyboard_preserves_layout_and_button_actions(self):
         keyboard = bot._welcome_inline_keyboard("en")
         self.assertEqual(

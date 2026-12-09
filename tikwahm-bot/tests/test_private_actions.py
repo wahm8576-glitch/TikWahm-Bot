@@ -845,6 +845,99 @@ class PrivateSectionTests(unittest.TestCase):
         self.fake_bot.send_message.assert_not_awaited()
         self.fake_bot.answer_callback_query.assert_awaited_once()
 
+    def test_old_private_callback_is_gated_after_section_is_merged_with_vip(self):
+        self.section.vip_access = lambda _user_id: False
+        self.section.vip_trial_available = lambda _user_id: True
+
+        self.run_async(self.section.callback(self.call("private:consent")))
+
+        self.assertNotIn(self.user.id, self.section.pending_sessions)
+        self.fake_bot.answer_callback_query.assert_awaited_once()
+        self.assertIn("VIP", self.fake_bot.send_message.await_args.kwargs["text"])
+        markup = self.fake_bot.send_message.await_args.kwargs["reply_markup"]
+        self.assertTrue(any(
+            button.callback_data == "vip:trial"
+            for row in markup.keyboard for button in row
+        ))
+
+    def test_pending_session_text_is_not_processed_after_vip_merge(self):
+        self.section.vip_access = lambda _user_id: False
+        self.section.vip_trial_available = lambda _user_id: True
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+
+        handled = self.run_async(
+            self.section.handle_message(self.private_message, "private-session-input")
+        )
+
+        self.assertTrue(handled)
+        self.assertIn(self.user.id, self.section.pending_sessions)
+        self.fake_bot.delete_message.assert_awaited_once_with(321, 654)
+        self.assertIn("حُذفت رسالتها", self.fake_bot.send_message.await_args.kwargs["text"])
+
+    def test_cancel_remains_available_when_vip_access_is_required(self):
+        self.section.vip_access = lambda _user_id: False
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+
+        handled = self.run_async(self.section.handle_message(self.private_message, "/cancel"))
+
+        self.assertTrue(handled)
+        self.assertNotIn(self.user.id, self.section.pending_sessions)
+        self.fake_bot.reply_to.assert_awaited_once()
+        self.fake_bot.send_message.assert_not_awaited()
+
+    def test_pending_private_input_in_group_does_not_show_vip_prompt(self):
+        self.section.vip_access = lambda _user_id: False
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        group_message = SimpleNamespace(
+            chat=SimpleNamespace(id=-100321, type="group"),
+            from_user=self.user,
+            message_id=654,
+        )
+
+        handled = self.run_async(self.section.handle_message(group_message, "secret"))
+
+        self.assertTrue(handled)
+        self.fake_bot.reply_to.assert_awaited_once()
+        self.fake_bot.send_message.assert_not_awaited()
+
+    def test_pending_session_file_is_not_downloaded_after_vip_merge(self):
+        self.section.vip_access = lambda _user_id: False
+        self.section.vip_trial_available = lambda _user_id: False
+        self.section.pending_sessions[self.user.id] = self.section._now() + 60
+        message = SimpleNamespace(
+            chat=self.private_message.chat,
+            from_user=self.user,
+            message_id=654,
+            document=SimpleNamespace(
+                file_name="cookies.json",
+                mime_type="application/json",
+                file_size=100,
+                file_id="synthetic-file-id",
+            ),
+        )
+
+        handled = self.run_async(self.section.handle_document(message))
+
+        self.assertTrue(handled)
+        self.fake_bot.delete_message.assert_awaited_once_with(321, 654)
+        self.fake_bot.send_message.assert_awaited_once()
+        self.assertEqual(
+            self.fake_bot.send_message.await_args.kwargs["text"],
+            "لم تتم معالجة بيانات الجلسة، وحُذفت رسالتها لأن هذا الإجراء يتطلب عضوية VIP فعالة.",
+        )
+
+    def test_linked_account_does_not_offer_private_actions_after_vip_merge(self):
+        self.section.vip_access = lambda _user_id: False
+        self.install_repost_session()
+        self.private_message.text = "https://www.tiktok.com/@sample/video/1234567890123456789"
+
+        offered = self.run_async(
+            self.section.offer_video_actions(self.private_message, self.private_message.text)
+        )
+
+        self.assertFalse(offered)
+        self.fake_bot.send_message.assert_not_awaited()
+
     def test_session_message_is_deleted_and_account_card_shows_only_returned_fields(self):
         self.section.pending_sessions[self.user.id] = self.section._now() + 60
         fake_manager = MagicMock()

@@ -38,7 +38,11 @@ except ImportError:  # Firebase is optional for local/mock runs.
 from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
-from admin_panel import AdminPanel
+from admin_panel import (
+    AdminPanel,
+    LEGACY_SUBSCRIPTION_CHECK_CALLBACK,
+    SUBSCRIPTION_CHECK_CALLBACK,
+)
 from private_section import PrivateSection
 from tiktok_stories import (
     TikTokStoryAccessBlocked,
@@ -2907,6 +2911,8 @@ _WELCOME_COPY = {
         "send": "أرسل يوزر أو رابط مقطع.",
         "sections": "يمكنك استخدام الأقسام من الأزرار بالأسفل.",
         "private": "القسم الخاص 🔐",
+        "vip": "ميزات VIP 👑",
+        "trial": "ابدأ تجربة VIP المجانية 🎁",
         "search": "قسم البحث 🪐",
         "download": "قسم التحميل ⬇️",
         "change_language": "تغيير اللغة 🌐",
@@ -2922,6 +2928,8 @@ _WELCOME_COPY = {
         "send": "Send a username or a video link.",
         "sections": "Use the sections from the buttons below.",
         "private": "Private Section 🔐",
+        "vip": "VIP Features 👑",
+        "trial": "Start free VIP trial 🎁",
         "search": "Search Section 🪐",
         "download": "Download Section ⬇️",
         "change_language": "Change language 🌐",
@@ -2970,8 +2978,7 @@ def _user_language(user):
     saved = _USER_LANGUAGE_OVERRIDES.get(user_id)
     if saved in _WELCOME_COPY:
         return saved
-    language_code = str(getattr(user, "language_code", "") or "").lower().split("-", 1)[0]
-    return language_code if language_code in _WELCOME_COPY else "ar"
+    return "ar"
 
 
 def _rich_buttons_block(*buttons):
@@ -3007,22 +3014,40 @@ def _welcome_rich_message(user, language):
     }
 
 
-def _welcome_inline_keyboard(language):
+def _welcome_inline_keyboard(language, user_id=None):
     language = language if language in _WELCOME_COPY else "ar"
     copy = _WELCOME_COPY[language]
     keyboard = types.InlineKeyboardMarkup(row_width=2)
-    # زر «القسم الخاص» يظهر منفردًا في صف.
-    keyboard.row(types.InlineKeyboardButton(
-        copy["private"], callback_data="menu:private"
-    ))
+    panel = globals().get("ADMIN_PANEL")
+    if panel is not None and panel.private_section_is_vip():
+        keyboard.row(types.InlineKeyboardButton(copy["vip"], callback_data="menu:vip"))
+    else:
+        keyboard.row(types.InlineKeyboardButton(copy["private"], callback_data="menu:private"))
     # زرا البحث والتنزيل يظهران جنبًا إلى جنب.
     keyboard.row(
         types.InlineKeyboardButton(copy["search"], callback_data="menu:search"),
         types.InlineKeyboardButton(copy["download"], callback_data="menu:download"),
     )
+    if panel is not None and panel.vip_trial_available(user_id):
+        keyboard.row(types.InlineKeyboardButton(copy["trial"], callback_data="vip:trial"))
     # زر تغيير اللغة في صف مستقل أسفل القائمة.
     keyboard.row(types.InlineKeyboardButton(
         copy["change_language"], callback_data="lang:choose"
+    ))
+    return keyboard
+
+
+def _vip_menu_keyboard(language, user_id):
+    language = language if language in _WELCOME_COPY else "ar"
+    copy = _WELCOME_COPY[language]
+    panel = globals().get("ADMIN_PANEL")
+    keyboard = types.InlineKeyboardMarkup(row_width=1)
+    if panel is not None and panel.private_section_is_vip() and panel.is_vip(user_id):
+        keyboard.add(types.InlineKeyboardButton(copy["private"], callback_data="menu:private"))
+    if panel is not None and panel.vip_trial_available(user_id):
+        keyboard.add(types.InlineKeyboardButton(copy["trial"], callback_data="vip:trial"))
+    keyboard.add(types.InlineKeyboardButton(
+        "رجوع" if language == "ar" else "Back", callback_data="menu:home"
     ))
     return keyboard
 
@@ -3054,7 +3079,7 @@ async def _remove_legacy_reply_keyboard(chat_id):
 def _welcome_button_action(text, language):
     language = language if language in _WELCOME_COPY else "ar"
     text = str(text or "").strip()
-    for action in ("private", "search", "download", "change_language"):
+    for action in ("private", "vip", "search", "download", "change_language"):
         label = _WELCOME_COPY[language][action]
         if text in {label, label.rsplit(" ", 1)[0]}:
             return action
@@ -3153,7 +3178,7 @@ async def _send_welcome_menu(
         chat_id,
         _welcome_rich_message(user, language),
         reply_to_message_id=reply_to_message_id,
-        reply_markup=_welcome_inline_keyboard(language),
+        reply_markup=_welcome_inline_keyboard(language, getattr(user, "id", None)),
     )
 
 
@@ -3166,13 +3191,75 @@ async def _send_language_picker(chat_id, user, reply_to_message_id=None):
     )
 
 
-PRIVATE_SECTION = PrivateSection(bot, types, _send_rich_menu, _user_language)
+def _private_section_vip_access(user_id):
+    panel = globals().get("ADMIN_PANEL")
+    return panel is None or not panel.private_section_is_vip() or panel.is_vip(user_id)
+
+
+def _private_section_trial_available(user_id):
+    panel = globals().get("ADMIN_PANEL")
+    return bool(panel is not None and panel.vip_trial_available(user_id))
+
+
+PRIVATE_SECTION = PrivateSection(
+    bot,
+    types,
+    _send_rich_menu,
+    _user_language,
+    vip_access=_private_section_vip_access,
+    vip_trial_available=_private_section_trial_available,
+)
 
 
 # ===== محتوى زري «القسم الخاص» و«قسم البحث» والانتقال إلى قسم التحميل =====
 async def _send_menu_section(chat_id, user, action, reply_to_message_id=None):
     language = _user_language(user)
+    panel = globals().get("ADMIN_PANEL")
+    user_id = getattr(user, "id", None)
+    if action == "vip":
+        active = bool(panel is not None and panel.is_vip(user_id))
+        trial_available = bool(panel is not None and panel.vip_trial_available(user_id))
+        if language == "en":
+            text = (
+                "Your VIP access is active. The private section is available below."
+                if active and panel.private_section_is_vip()
+                else "VIP features unlock access to eligible account tools."
+            )
+            if trial_available:
+                text += f" A free VIP trial is available for {panel.state['vip_trial_days']} days."
+        else:
+            text = (
+                "عضوية VIP مفعّلة لديك. القسم الخاص متاح من الزر أدناه."
+                if active and panel.private_section_is_vip()
+                else "تتيح عضوية VIP الوصول إلى الميزات المؤهلة في البوت."
+            )
+            if trial_available:
+                text += f" تتوفر تجربة مجانية لمدة {panel.state['vip_trial_days']} أيام."
+        await _send_rich_menu(
+            chat_id,
+            {"blocks": [{"type": "paragraph", "text": text}], "is_rtl": language == "ar"},
+            reply_to_message_id=reply_to_message_id,
+            reply_markup=_vip_menu_keyboard(language, user_id),
+        )
+        return
     if action == "private":
+        if panel is not None and panel.private_section_is_vip() and not panel.is_vip(user_id):
+            trial_available = panel.vip_trial_available(user_id)
+            if language == "en":
+                text = "The private section is part of VIP features."
+                if trial_available:
+                    text += f" Start a free {panel.state['vip_trial_days']}-day trial to unlock it."
+            else:
+                text = "القسم الخاص مدمج ضمن ميزات VIP."
+                if trial_available:
+                    text += f" ابدأ التجربة المجانية لمدة {panel.state['vip_trial_days']} أيام لفتحه."
+            await _send_rich_menu(
+                chat_id,
+                {"blocks": [{"type": "paragraph", "text": text}], "is_rtl": language == "ar"},
+                reply_to_message_id=reply_to_message_id,
+                reply_markup=_vip_menu_keyboard(language, user_id),
+            )
+            return
         await PRIVATE_SECTION.send_menu(
             chat_id, user, reply_to_message_id=reply_to_message_id, language=language
         )
@@ -4121,6 +4208,70 @@ ADMIN_PANEL = AdminPanel(
     storage_path=_ADMIN_STORAGE_FILE,
     firestore_document=_ADMIN_PANEL_FIRESTORE_DOCUMENT,
 )
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(
+        getattr(call, "data", None)
+        in {SUBSCRIPTION_CHECK_CALLBACK, LEGACY_SUBSCRIPTION_CHECK_CALLBACK}
+    )
+)
+async def subscription_check_callback(call):
+    if ADMIN_PANEL is None:
+        await bot.answer_callback_query(call.id, text="تعذر التحقق الآن.", show_alert=True)
+        return
+    verified = await ADMIN_PANEL.handle_subscription_check(call)
+    if verified:
+        message = getattr(call, "message", None)
+        chat = getattr(message, "chat", None)
+        if chat is not None:
+            await _send_welcome_menu(
+                chat.id,
+                getattr(call, "from_user", None),
+                reply_to_message_id=getattr(message, "message_id", None),
+            )
+
+
+@bot.callback_query_handler(
+    func=lambda call: str(getattr(call, "data", "") or "") == "vip:trial"
+)
+async def vip_trial_callback(call):
+    user = getattr(call, "from_user", None)
+    user_id = getattr(user, "id", None)
+    message = getattr(call, "message", None)
+    chat = getattr(message, "chat", None)
+    if user_id is None or getattr(chat, "type", None) != "private":
+        await bot.answer_callback_query(
+            call.id, text="ابدأ التجربة في المحادثة الخاصة مع البوت.", show_alert=True
+        )
+        return
+    try:
+        result = await ADMIN_PANEL.claim_vip_trial(user_id)
+    except Exception as exc:
+        print(f"VIP trial activation failed ({type(exc).__name__}).", flush=True)
+        await bot.answer_callback_query(
+            call.id, text="تعذر تفعيل التجربة الآن؛ حاول لاحقًا.", show_alert=True
+        )
+        return
+    status = result.get("status")
+    if status == "started":
+        days = result["days"]
+        await bot.answer_callback_query(call.id, text="تم تفعيل التجربة المجانية.")
+        await bot.send_message(
+            chat_id=chat.id,
+            text=f"تم تفعيل تجربة VIP المجانية لمدة {days} يومًا. يمكنك الآن استخدام ميزات VIP.",
+        )
+        await _send_welcome_menu(
+            chat.id, user, reply_to_message_id=getattr(message, "message_id", None)
+        )
+        return
+    status_text = {
+        "disabled": "التجربة المجانية غير متاحة حاليًا.",
+        "already_vip": "عضوية VIP مفعّلة لديك بالفعل.",
+        "already_claimed": "استخدمت تجربة VIP المجانية من قبل.",
+        "invalid_user": "تعذر تحديد حساب Telegram.",
+    }.get(status, "تعذر تفعيل التجربة الآن.")
+    await bot.answer_callback_query(call.id, text=status_text, show_alert=True)
 
 
 _COUNTRY_LOOKUP_TTL_SECONDS = 30 * 24 * 60 * 60

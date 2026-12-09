@@ -8,7 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from admin_panel import AdminPanel, validate_storage
+from admin_panel import (
+    AdminPanel,
+    LEGACY_SUBSCRIPTION_CHECK_CALLBACK,
+    SUBSCRIPTION_CHECK_CALLBACK,
+    validate_storage,
+)
 from telebot import types
 
 
@@ -18,6 +23,8 @@ class FakeBot:
         self.replies = []
         self.member_status = "left"
         self.callback_handler = None
+        self.member_calls = []
+        self.answers = []
 
     def callback_query_handler(self, func):
         def register(handler):
@@ -33,6 +40,7 @@ class FakeBot:
         self.replies.append(text)
 
     async def get_chat_member(self, chat_id, user_id):
+        self.member_calls.append((chat_id, user_id))
         return SimpleNamespace(status=self.member_status, is_member=False)
 
     async def get_chat(self, chat_id):
@@ -42,6 +50,7 @@ class FakeBot:
         return SimpleNamespace(id=9001)
 
     async def answer_callback_query(self, *args, **kwargs):
+        self.answers.append((args, kwargs))
         return True
 
     async def edit_message_text(self, **kwargs):
@@ -109,6 +118,129 @@ class AdminPanelTests(unittest.IsolatedAsyncioTestCase):
         subscribed, missing = await self.panel.check_membership(333, refresh=True)
         self.assertTrue(subscribed)
         self.assertEqual(missing, [])
+
+    async def test_gate_shows_channel_title_and_uses_separate_subscription_callback(self):
+        markup = self.panel._gate_markup([{
+            "chat_id": "-100123456789",
+            "title": "أمن اليمن",
+            "username": "Yemen_Sec",
+            "link": "https://t.me/Yemen_Sec",
+        }]).to_dict()["inline_keyboard"]
+        self.assertEqual(markup[0][0]["text"], "الاشتراك في أمن اليمن")
+        self.assertEqual(markup[1][0]["callback_data"], SUBSCRIPTION_CHECK_CALLBACK)
+        admin_callback_filter = self.bot.callback_handler[0]
+        self.assertFalse(admin_callback_filter(SimpleNamespace(
+            data=LEGACY_SUBSCRIPTION_CHECK_CALLBACK
+        )))
+
+    async def test_subscription_check_forces_fresh_telegram_membership_lookup(self):
+        self.panel.state["required_channels"] = [{
+            "chat_id": "-100123456789",
+            "title": "أمن اليمن",
+            "username": "Yemen_Sec",
+            "link": "https://t.me/Yemen_Sec",
+        }]
+        self.panel.state["required_enabled"] = True
+        self.panel.membership_cache[("333", "-100123456789")] = (
+            10**12, False, False
+        )
+        self.bot.member_status = "member"
+        call = SimpleNamespace(
+            id="check-1",
+            data=SUBSCRIPTION_CHECK_CALLBACK,
+            from_user=SimpleNamespace(id=333, first_name="User", username="user"),
+            message=SimpleNamespace(
+                message_id=22,
+                chat=SimpleNamespace(id=333, type="private"),
+            ),
+        )
+        verified = await self.panel.handle_subscription_check(call)
+        self.assertTrue(verified)
+        self.assertEqual(self.bot.member_calls, [("-100123456789", 333)])
+        self.assertEqual(self.bot.answers[0][0], ("check-1",))
+
+    async def test_failed_live_subscription_check_reprompts_with_actual_status(self):
+        self.panel.state["required_channels"] = [{
+            "chat_id": "-100123456789",
+            "title": "أمن اليمن",
+            "username": "Yemen_Sec",
+            "link": "https://t.me/Yemen_Sec",
+        }]
+        self.panel.state["required_enabled"] = True
+        self.bot.member_status = "left"
+        call = SimpleNamespace(
+            id="check-2",
+            data=SUBSCRIPTION_CHECK_CALLBACK,
+            from_user=SimpleNamespace(id=334, first_name="User", username="user"),
+            message=SimpleNamespace(
+                message_id=23,
+                chat=SimpleNamespace(id=334, type="private"),
+            ),
+        )
+        verified = await self.panel.handle_subscription_check(call)
+        self.assertFalse(verified)
+        self.assertEqual(self.bot.member_calls, [("-100123456789", 334)])
+        self.assertIn("اشترك في القنوات", self.bot.sent[0]["text"])
+        self.assertEqual(
+            self.bot.sent[0]["reply_markup"].to_dict()["inline_keyboard"][0][0]["text"],
+            "الاشتراك في أمن اليمن",
+        )
+
+    async def test_vip_trial_is_configurable_persistent_and_single_use(self):
+        self.panel.state["vip_trial_enabled"] = True
+        self.panel.state["vip_trial_days"] = 5
+        self.assertTrue(self.panel.vip_trial_available(444))
+        result = await self.panel.claim_vip_trial(444, at=1_000)
+        self.assertEqual(result["status"], "started")
+        self.assertEqual(result["days"], 5)
+        self.assertEqual(result["expires_at"], 1_000 + 5 * 86400)
+        self.assertTrue(self.panel.is_vip(444, now=1_001))
+        self.assertFalse(self.panel.vip_trial_available(444, now=1_001))
+        expired_retry = await self.panel.claim_vip_trial(
+            444, at=1_000 + 5 * 86400 + 1
+        )
+        self.assertEqual(expired_retry["status"], "already_claimed")
+
+        reloaded = AdminPanel(self.bot, types, storage_path=self.path)
+        await reloaded.initialize()
+        self.assertEqual(reloaded.state["vip_trial_days"], 5)
+        self.assertIn("444", reloaded.state["vip_trial_claimed"])
+
+    async def test_admin_can_set_trial_length_toggle_it_and_merge_private_section(self):
+        admin = SimpleNamespace(
+            id=5653088167,
+            first_name="Admin",
+            username="admin",
+        )
+        admin_chat = SimpleNamespace(id=5653088167, type="private")
+        open_trial_settings = SimpleNamespace(
+            id="trial-settings",
+            data="adminpanel:vip:trial:duration",
+            from_user=admin,
+            message=SimpleNamespace(message_id=22, chat=admin_chat),
+        )
+        await self.panel.handle_callback(open_trial_settings)
+        message = SimpleNamespace(from_user=admin, chat=admin_chat, text="14")
+        self.assertTrue(await self.panel.handle_message(message, "14"))
+        self.assertEqual(self.panel.state["vip_trial_days"], 14)
+
+        toggle_trial = SimpleNamespace(
+            id="trial-toggle",
+            data="adminpanel:vip:trial:toggle",
+            from_user=admin,
+            message=SimpleNamespace(message_id=23, chat=admin_chat),
+        )
+        await self.panel.handle_callback(toggle_trial)
+        self.assertTrue(self.panel.state["vip_trial_enabled"])
+
+        toggle_private = SimpleNamespace(
+            id="private-toggle",
+            data="adminpanel:vip:private_toggle",
+            from_user=admin,
+            message=SimpleNamespace(message_id=24, chat=admin_chat),
+        )
+        await self.panel.handle_callback(toggle_private)
+        self.assertTrue(self.panel.private_section_is_vip())
 
     async def test_admin_command_is_restricted_to_configured_user(self):
         message = SimpleNamespace(

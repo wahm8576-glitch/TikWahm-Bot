@@ -19,10 +19,13 @@ from urllib.parse import urlparse
 
 ADMIN_USER_ID = 5653088167
 CALLBACK_PREFIX = "adminpanel:"
+SUBSCRIPTION_CHECK_CALLBACK = "subscription:check"
+LEGACY_SUBSCRIPTION_CHECK_CALLBACK = f"{CALLBACK_PREFIX}subcheck"
 MAX_STORAGE_BYTES = 900_000
 MAX_USERS = 50_000
 MAX_CHANNELS = 20
 MAX_VIP_DURATION_DAYS = 3650
+DEFAULT_VIP_TRIAL_DAYS = 7
 BROADCAST_MAX_CHARS = 4000
 MEMBERSHIP_CACHE_SECONDS = 20
 
@@ -35,6 +38,10 @@ def _empty_state():
         "required_channels": [],
         "required_enabled": False,
         "vip_duration_days": 30,
+        "vip_trial_enabled": False,
+        "vip_trial_days": DEFAULT_VIP_TRIAL_DAYS,
+        "vip_trial_claimed": {},
+        "private_section_in_vip": False,
     }
 
 
@@ -55,6 +62,9 @@ def validate_storage(payload):
         raise ValueError("قائمة VIP غير صالحة أو تجاوزت الحد.")
     if not isinstance(channels, list) or len(channels) > MAX_CHANNELS:
         raise ValueError("قائمة القنوات غير صالحة أو تجاوزت الحد.")
+    trial_claimed = payload.get("vip_trial_claimed", {})
+    if not isinstance(trial_claimed, dict) or len(trial_claimed) > MAX_USERS:
+        raise ValueError("سجل تجارب VIP غير صالح أو تجاوز الحد.")
 
     normalized_users = {}
     for key, record in users.items():
@@ -108,9 +118,22 @@ def validate_storage(payload):
         })
         seen_channel_ids.add(chat_id)
 
+    normalized_trial_claimed = {}
+    for key, record in trial_claimed.items():
+        user_id = str(key)
+        if not _numeric_id(user_id) or not isinstance(record, dict):
+            raise ValueError("يحتوي سجل تجارب VIP على معرّف أو سجل غير صالح.")
+        claimed_at = _finite_timestamp(record.get("claimed_at"), default=None)
+        if claimed_at is None or claimed_at < 0:
+            raise ValueError("تاريخ استخدام تجربة VIP غير صالح.")
+        normalized_trial_claimed[user_id] = {"claimed_at": claimed_at}
+
     duration = payload.get("vip_duration_days", 30)
     if isinstance(duration, bool) or not isinstance(duration, int) or not 1 <= duration <= MAX_VIP_DURATION_DAYS:
         raise ValueError(f"مدة VIP يجب أن تكون من 1 إلى {MAX_VIP_DURATION_DAYS} يومًا.")
+    trial_days = payload.get("vip_trial_days", DEFAULT_VIP_TRIAL_DAYS)
+    if isinstance(trial_days, bool) or not isinstance(trial_days, int) or not 1 <= trial_days <= MAX_VIP_DURATION_DAYS:
+        raise ValueError(f"مدة تجربة VIP يجب أن تكون من 1 إلى {MAX_VIP_DURATION_DAYS} يومًا.")
 
     return {
         "version": 1,
@@ -119,6 +142,10 @@ def validate_storage(payload):
         "required_channels": normalized_channels,
         "required_enabled": bool(payload.get("required_enabled", False)),
         "vip_duration_days": duration,
+        "vip_trial_enabled": bool(payload.get("vip_trial_enabled", False)),
+        "vip_trial_days": trial_days,
+        "vip_trial_claimed": normalized_trial_claimed,
+        "private_section_in_vip": bool(payload.get("private_section_in_vip", False)),
     }
 
 
@@ -157,6 +184,7 @@ class AdminPanel:
             func=lambda call: bool(
                 getattr(call, "data", None)
                 and str(call.data).startswith(CALLBACK_PREFIX)
+                and str(call.data) != LEGACY_SUBSCRIPTION_CHECK_CALLBACK
             )
         )(self.handle_callback)
 
@@ -295,6 +323,43 @@ class AdminPanel:
         record = self.state.get("vip", {}).get(str(user_id))
         return bool(isinstance(record, dict) and _finite_timestamp(record.get("expires_at"), 0) > now)
 
+    def vip_trial_available(self, user_id, now=None):
+        if user_id is None or not self.state.get("vip_trial_enabled"):
+            return False
+        key = str(user_id)
+        return (
+            _numeric_id(key)
+            and key not in self.state.get("vip_trial_claimed", {})
+            and not self.is_vip(user_id, now=now)
+        )
+
+    def private_section_is_vip(self):
+        return bool(self.state.get("private_section_in_vip", False))
+
+    async def claim_vip_trial(self, user_id, *, at=None):
+        now = time.time() if at is None else float(at)
+        key = str(user_id)
+        if not _numeric_id(key):
+            return {"status": "invalid_user"}
+        async with self._lock:
+            candidate = copy.deepcopy(self.state)
+            if not candidate.get("vip_trial_enabled"):
+                return {"status": "disabled"}
+            if self.is_vip(user_id, now=now):
+                return {"status": "already_vip"}
+            if key in candidate.get("vip_trial_claimed", {}):
+                return {"status": "already_claimed"}
+            days = candidate["vip_trial_days"]
+            expires_at = now + days * 86400
+            candidate["vip"][key] = {
+                "expires_at": expires_at,
+                "granted_at": now,
+                "granted_by": "free_trial",
+            }
+            candidate["vip_trial_claimed"][key] = {"claimed_at": now}
+            await self._commit_locked(candidate)
+        return {"status": "started", "days": days, "expires_at": expires_at}
+
     def _vip_count(self, now=None):
         now = time.time() if now is None else float(now)
         return sum(
@@ -316,6 +381,17 @@ class AdminPanel:
             self.types.InlineKeyboardButton("عدد VIP", callback_data="adminpanel:vip:count"),
             self.types.InlineKeyboardButton("مدة VIP", callback_data="adminpanel:vip:duration"),
         )
+        markup.row(self.types.InlineKeyboardButton(
+            "إعداد تجربة VIP المجانية", callback_data="adminpanel:vip:trial"
+        ))
+        private_toggle = (
+            "فصل القسم الخاص عن VIP"
+            if self.private_section_is_vip()
+            else "دمج القسم الخاص مع VIP"
+        )
+        markup.row(self.types.InlineKeyboardButton(
+            private_toggle, callback_data="adminpanel:vip:private_toggle"
+        ))
         markup.row(
             self.types.InlineKeyboardButton("إضافة الكل إلى VIP", callback_data="adminpanel:vip:add_all"),
             self.types.InlineKeyboardButton("حذف كل VIP", callback_data="adminpanel:vip:clear"),
@@ -352,7 +428,31 @@ class AdminPanel:
             f"المستخدمون المسجلون: {len(self.state['users'])}\n"
             f"أعضاء VIP النشطون: {active}\n"
             f"مدة VIP الافتراضية: {self.state['vip_duration_days']} يوم\n"
+            f"التجربة المجانية: {'مفعّلة' if self.state.get('vip_trial_enabled') else 'متوقفة'} — {self.state['vip_trial_days']} أيام\n"
+            f"القسم الخاص: {'ضمن VIP' if self.private_section_is_vip() else 'زر مستقل'}\n"
             f"الاشتراك الإجباري: {'مفعّل' if self.state.get('required_enabled') and self.state['required_channels'] else 'متوقف'}"
+        )
+
+    def _vip_trial_markup(self):
+        markup = self.types.InlineKeyboardMarkup(row_width=1)
+        toggle_text = "إيقاف التجربة المجانية" if self.state.get("vip_trial_enabled") else "تفعيل التجربة المجانية"
+        markup.add(self.types.InlineKeyboardButton(
+            toggle_text, callback_data="adminpanel:vip:trial:toggle"
+        ))
+        markup.add(self.types.InlineKeyboardButton(
+            "تعديل مدة التجربة بالأيام", callback_data="adminpanel:vip:trial:duration"
+        ))
+        markup.add(self.types.InlineKeyboardButton("رجوع للوحة", callback_data="adminpanel:open"))
+        return markup
+
+    def _vip_trial_text(self):
+        status = "مفعّلة" if self.state.get("vip_trial_enabled") else "متوقفة"
+        return (
+            "إعداد تجربة VIP المجانية\n"
+            f"الحالة: {status}\n"
+            f"المدة: {self.state['vip_trial_days']} يومًا\n"
+            f"المستخدمون الذين بدأوا التجربة: {len(self.state.get('vip_trial_claimed', {}))}\n"
+            "يستطيع كل مستخدم استخدام التجربة مرة واحدة فقط."
         )
 
     def _channels_text(self):
@@ -365,15 +465,19 @@ class AdminPanel:
         if channels:
             lines.append("\nالقنوات:")
             for index, channel in enumerate(channels, start=1):
-                label = channel.get("username") and f"@{channel['username']}" or channel.get("title") or "قناة"
+                label = channel.get("title") or (f"@{channel['username']}" if channel.get("username") else "قناة")
                 lines.append(f"{index}. {label} — {channel['chat_id']}")
         else:
             lines.append("\nلا توجد قنوات مضافة.")
         return "\n".join(lines)
 
-    async def _show_panel(self, chat_id, message_id=None, *, channels=False):
-        text = self._channels_text() if channels else self._main_text()
-        markup = self._channels_markup() if channels else self._main_markup()
+    async def _show_panel(self, chat_id, message_id=None, *, channels=False, vip_trial=False):
+        if channels:
+            text, markup = self._channels_text(), self._channels_markup()
+        elif vip_trial:
+            text, markup = self._vip_trial_text(), self._vip_trial_markup()
+        else:
+            text, markup = self._main_text(), self._main_markup()
         if message_id is not None:
             try:
                 await self.bot.edit_message_text(
@@ -413,10 +517,11 @@ class AdminPanel:
                     self.membership_cache[cache_key] = (
                         now + MEMBERSHIP_CACHE_SECONDS, member, error
                     )
-                except Exception:
+                except Exception as exc:
                     member = False
                     error = True
                     self.membership_cache.pop(cache_key, None)
+                    print(f"Telegram getChatMember check failed ({type(exc).__name__}).", flush=True)
             if not member:
                 missing.append({**channel, "verification_error": error})
         return not missing, missing
@@ -424,9 +529,9 @@ class AdminPanel:
     def _gate_markup(self, channels):
         markup = self.types.InlineKeyboardMarkup(row_width=1)
         for index, channel in enumerate(channels, start=1):
-            title = str(channel.get("username") and f"@{channel['username']}" or channel.get("title") or f"القناة {index}")
+            title = str(channel.get("title") or f"القناة {index}")
             markup.add(self.types.InlineKeyboardButton(f"الاشتراك في {title}"[:64], url=channel["link"]))
-        markup.add(self.types.InlineKeyboardButton("تحققت من الاشتراك", callback_data="adminpanel:subcheck"))
+        markup.add(self.types.InlineKeyboardButton("تحققت من الاشتراك", callback_data=SUBSCRIPTION_CHECK_CALLBACK))
         return markup
 
     def _gate_text(self, channels):
@@ -482,7 +587,10 @@ class AdminPanel:
             if user_id is None or getattr(chat, "type", None) != "private":
                 return False
             await self.track_user(user)
-            if self.is_admin(user_id) or str(getattr(callback, "data", "")) == f"{CALLBACK_PREFIX}subcheck":
+            if self.is_admin(user_id) or str(getattr(callback, "data", "")) in {
+                SUBSCRIPTION_CHECK_CALLBACK,
+                LEGACY_SUBSCRIPTION_CHECK_CALLBACK,
+            }:
                 return False
             subscribed, missing = await self.check_membership(user_id)
             if subscribed:
@@ -521,6 +629,35 @@ class AdminPanel:
                 inline_query.id, [result], cache_time=0, is_personal=True
             )
             return True
+        return False
+
+    async def handle_subscription_check(self, callback):
+        user = getattr(callback, "from_user", None)
+        user_id = getattr(user, "id", None)
+        message = getattr(callback, "message", None)
+        chat = getattr(message, "chat", None)
+        if user_id is None or getattr(chat, "type", None) != "private":
+            await self.bot.answer_callback_query(
+                callback.id, text="أكمل التحقق في المحادثة الخاصة مع البوت.", show_alert=True
+            )
+            return False
+        await self.track_user(user)
+        subscribed, missing = await self.check_membership(user_id, refresh=True)
+        if subscribed:
+            await self.bot.answer_callback_query(callback.id, text="تم التحقق من اشتراكك.")
+            return True
+        verification_error = any(channel.get("verification_error") for channel in missing)
+        alert_text = (
+            "تعذر التحقق من Telegram الآن؛ أعد المحاولة بعد قليل."
+            if verification_error
+            else "لم يظهر اشتراكك في كل القنوات المطلوبة بعد."
+        )
+        await self.bot.answer_callback_query(callback.id, text=alert_text, show_alert=True)
+        await self.bot.send_message(
+            chat_id=chat.id,
+            text=self._gate_text(missing),
+            reply_markup=self._gate_markup(missing),
+        )
         return False
 
     async def handle_message(self, message, raw_text=None):
@@ -578,6 +715,21 @@ class AdminPanel:
                 await self._commit_locked(candidate)
             self.pending.pop(self.admin_user_id, None)
             await self.bot.send_message(message.chat.id, f"تم ضبط مدة VIP الافتراضية على {duration_text} يومًا.")
+            return True
+        if pending == "vip_trial_duration":
+            duration_text = _to_ascii_digits(text).strip()
+            if not duration_text.isdecimal() or not 1 <= int(duration_text) <= MAX_VIP_DURATION_DAYS:
+                await self.bot.reply_to(message, f"أرسل عدد أيام من 1 إلى {MAX_VIP_DURATION_DAYS}، أو /cancel للإلغاء.")
+                return True
+            async with self._lock:
+                candidate = copy.deepcopy(self.state)
+                candidate["vip_trial_days"] = int(duration_text)
+                await self._commit_locked(candidate)
+            self.pending.pop(self.admin_user_id, None)
+            await self.bot.send_message(
+                chat_id=message.chat.id,
+                text=f"تم ضبط مدة تجربة VIP على {duration_text} يومًا.",
+            )
             return True
         if pending == "channel_add":
             result = await self._add_channel_from_text(text)
@@ -860,6 +1012,26 @@ class AdminPanel:
                 chat_id=chat.id,
                 text=f"أرسل مدة VIP الافتراضية بالأيام (1–{MAX_VIP_DURATION_DAYS}). تطبق على الإضافات التالية."
             )
+        elif action == "vip:trial":
+            await self._show_panel(chat.id, message.message_id, vip_trial=True)
+        elif action == "vip:trial:toggle":
+            async with self._lock:
+                candidate = copy.deepcopy(self.state)
+                candidate["vip_trial_enabled"] = not candidate.get("vip_trial_enabled", False)
+                await self._commit_locked(candidate)
+            await self._show_panel(chat.id, message.message_id, vip_trial=True)
+        elif action == "vip:trial:duration":
+            self.pending[self.admin_user_id] = "vip_trial_duration"
+            await self.bot.send_message(
+                chat_id=chat.id,
+                text=f"أرسل مدة التجربة المجانية بالأيام (1–{MAX_VIP_DURATION_DAYS}). تطبق على التجارب الجديدة."
+            )
+        elif action == "vip:private_toggle":
+            async with self._lock:
+                candidate = copy.deepcopy(self.state)
+                candidate["private_section_in_vip"] = not candidate.get("private_section_in_vip", False)
+                await self._commit_locked(candidate)
+            await self._show_panel(chat.id, message.message_id)
         elif action == "vip:add_all":
             count = len(self.state["users"])
             await self.bot.send_message(

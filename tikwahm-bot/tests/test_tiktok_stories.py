@@ -286,7 +286,8 @@ class StoryBotFlowTests(unittest.TestCase):
     def test_story_delivery_sends_images_and_never_sends_video(self):
         msg = message(language="en")
         status = SimpleNamespace(message_id=404)
-        with patch.object(bot, "_fetch_public_tiktok_story_images", new_callable=AsyncMock,
+        with patch.dict(bot._USER_LANGUAGE_OVERRIDES, {505: "en"}), \
+             patch.object(bot, "_fetch_public_tiktok_story_images", new_callable=AsyncMock,
                           return_value=("public_demo", ["image-one", "image-two"])), \
              patch.object(bot, "_run_tiktok_story_request", new_callable=AsyncMock,
                           return_value=(image_bytes(), "jpg")), \
