@@ -348,7 +348,10 @@ class TikTokManager:
             data = payload.get("data")
             if not isinstance(data, dict):
                 continue
-            success = payload.get("message") == "success" or payload.get("status_code") in (0, "0")
+            response_code = payload.get("status_code")
+            if response_code is None:
+                response_code = payload.get("statusCode")
+            success = payload.get("message") == "success" or response_code in (0, "0")
             if not success:
                 continue
             containers = [data]

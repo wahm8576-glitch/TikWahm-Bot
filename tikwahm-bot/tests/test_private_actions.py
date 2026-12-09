@@ -260,6 +260,26 @@ sessionid=synthetic-session-value-123456; sessionid_ss=synthetic-session-value-1
         self.assertEqual(info["name"], "Nested name")
         self.assertEqual(info["sec_uid"], "MS4wLjABAAAA-nested")
 
+    def test_account_verification_accepts_camel_case_status_code(self):
+        fake_http = FakeHttpSession(
+            FakeResponse(
+                {
+                    "statusCode": 0,
+                    "data": {
+                        "user": {
+                            "user_id_str": "12345",
+                            "uniqueId": "camel_case_user",
+                        }
+                    },
+                }
+            )
+        )
+        with patch("private_actions.requests.Session", return_value=fake_http):
+            info = TikTokManager({"sessionid": "session-value-123456"}).get_account_info()
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["uid"], "12345")
+        self.assertEqual(info["username"], "camel_case_user")
+
     def test_account_display_fields_reject_controls_and_overlong_values(self):
         fake_http = FakeHttpSession(
             FakeResponse(
