@@ -38,6 +38,7 @@ except ImportError:  # Firebase is optional for local/mock runs.
 from telebot import apihelper, asyncio_helper, types
 from telebot.async_telebot import AsyncTeleBot
 import pycountry
+from admin_panel import AdminPanel
 from private_section import PrivateSection
 from tiktok_stories import (
     TikTokStoryAccessBlocked,
@@ -156,6 +157,7 @@ _COUNTRY_PAYMENT_LOCK = asyncio.Lock()
 _SUPPORT_PENDING_USER_IDS = set()
 _ADMIN_USER_ID = None
 _ADMIN_PENDING_PRICE_USER_ID = None
+ADMIN_PANEL = None
 _USER_SEARCH_LAST_AT = OrderedDict()
 _USER_SEARCH_COOLDOWN_LOCK = asyncio.Lock()
 _SEEN_WEBHOOK_UPDATE_IDS = OrderedDict()
@@ -3817,6 +3819,8 @@ async def country_admin_callback(call):
 
 @bot.message_handler(content_types=["document"])
 async def handle_private_section_document(message):
+    if ADMIN_PANEL is not None and await ADMIN_PANEL.handle_document(message):
+        return
     if await PRIVATE_SECTION.handle_document(message):
         return
 
@@ -3826,6 +3830,8 @@ async def handle_username_message(message):
     global _ADMIN_USER_ID, _ADMIN_PENDING_PRICE_USER_ID
     raw_text = getattr(message, "text", None) or ""
     user_id = getattr(getattr(message, "from_user", None), "id", None)
+    if ADMIN_PANEL is not None and await ADMIN_PANEL.handle_message(message, raw_text):
+        return
     if ADMIN_PANEL_COMMAND and user_id is not None and _constant_time_text_compare(raw_text, ADMIN_PANEL_COMMAND):
         if getattr(getattr(message, "chat", None), "type", None) != "private":
             await bot.reply_to(message, "لوحة الإدارة متاحة في المحادثة الخاصة فقط.")
@@ -4036,6 +4042,8 @@ async def retry_lookup_callback(call):
 async def lifespan(_app: FastAPI):
     global WEBHOOK_SECRET
     await _initialize_proxy_storage()
+    if ADMIN_PANEL is not None:
+        await ADMIN_PANEL.initialize()
     public_url = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
     if not public_url:
         raise RuntimeError("RENDER_EXTERNAL_URL is required to configure Telegram webhook")
@@ -4086,6 +4094,21 @@ if FIREBASE_SERVICE_ACCOUNT_JSON:
         raise RuntimeError(
             "تعذر تهيئة Firebase. تحقق من قيمة FIREBASE_SERVICE_ACCOUNT_JSON وصلاحية حساب الخدمة."
         ) from None
+
+_ADMIN_STORAGE_FILE = os.environ.get(
+    "TIKWAHM_ADMIN_STORAGE_FILE",
+    os.path.join(os.path.dirname(__file__), "tikwahm_admin_storage.json"),
+).strip()
+_ADMIN_PANEL_FIRESTORE_DOCUMENT = (
+    _FIRESTORE_CLIENT.collection("private_config").document("telegram_admin_panel")
+    if _FIRESTORE_CLIENT is not None else None
+)
+ADMIN_PANEL = AdminPanel(
+    bot,
+    types,
+    storage_path=_ADMIN_STORAGE_FILE,
+    firestore_document=_ADMIN_PANEL_FIRESTORE_DOCUMENT,
+)
 
 
 _COUNTRY_LOOKUP_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -4993,6 +5016,8 @@ async def _has_active_country_subscription(user_id, now=None):
     if user_id is None:
         return False
     now = time.time() if now is None else now
+    if ADMIN_PANEL is not None and ADMIN_PANEL.is_vip(user_id, now=now):
+        return True
     subscription = await _get_country_subscription(user_id)
     try:
         return bool(subscription and float(subscription.get("expires_at", 0)) > now)
@@ -5623,6 +5648,8 @@ def _claim_webhook_update(update_id):
 
 async def _process_webhook_update(update):
     try:
+        if ADMIN_PANEL is not None and await ADMIN_PANEL.intercept_update(update):
+            return
         await bot.process_new_updates([update])
     except Exception as exc:
         print(f"Telegram update processing failed ({type(exc).__name__}).", flush=True)

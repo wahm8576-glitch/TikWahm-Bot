@@ -5,5 +5,7 @@ proxy*.txt
 Webshare*.txt
 proxy_dashboard.json
 proxy_dashboard.json.*
+tikwahm_admin_storage.json
+tikwahm_admin_storage.json.*
 __pycache__/
 *.py[cod]
